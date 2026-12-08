@@ -97,6 +97,7 @@ def test_http_create_timeout_recover_pay_external_settlement_refund_and_cancel(t
         body = kwargs.get("json")
         if path == "/api/trade/orders/normal":
             assert body["expectedUnitPrice"] == 1800
+            assert body["expectedPayAmount"] == 1800 * body["quantity"]
             key = body["requestId"]
             if key not in keys:
                 order_id = 42 + len(orders)

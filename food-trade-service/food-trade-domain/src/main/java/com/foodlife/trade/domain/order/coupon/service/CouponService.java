@@ -85,8 +85,23 @@ public class CouponService {
             throw new IllegalArgumentException("user not login");
         }
         UserCouponEntity coupon = couponRepository.findUserCouponByIdAndUserId(userCouponId, userId);
-        validateCouponCanUse(coupon, orderAmount, packageSnapshot, LocalDateTime.now());
+        String error = couponUseError(coupon, orderAmount, packageSnapshot, LocalDateTime.now());
+        if (error != null) {
+            throw new IllegalArgumentException(error);
+        }
         return coupon;
+    }
+
+    public UserCouponEntity findBestCouponForOrder(Long userId, Long orderAmount, PackageTradeSnapshot packageSnapshot) {
+        if (userId == null) {
+            throw new IllegalArgumentException("user not login");
+        }
+        LocalDateTime now = LocalDateTime.now();
+        return couponRepository.listUnusedCouponsByDiscount(userId).stream()
+                .filter(coupon -> couponUseError(coupon, orderAmount, packageSnapshot, now) == null)
+                // Payment preparation requires a positive payable amount.
+                .filter(coupon -> coupon.getDiscountAmount() < orderAmount)
+                .findFirst().orElse(null);
     }
 
     public void markCouponUsed(Long userCouponId, Long userId, Long orderId) {
@@ -174,23 +189,23 @@ public class CouponService {
         }
     }
 
-    private void validateCouponCanUse(UserCouponEntity coupon, Long orderAmount, PackageTradeSnapshot packageSnapshot, LocalDateTime now) {
+    private String couponUseError(UserCouponEntity coupon, Long orderAmount, PackageTradeSnapshot packageSnapshot, LocalDateTime now) {
         if (coupon == null) {
-            throw new IllegalArgumentException("coupon not found");
+            return "coupon not found";
         }
         if (!CouponStatusConstants.UNUSED.equals(coupon.getCouponStatus())) {
-            throw new IllegalArgumentException("coupon status can not use");
+            return "coupon status can not use";
         }
         if (coupon.getValidStartTime() != null && coupon.getValidStartTime().isAfter(now)) {
-            throw new IllegalArgumentException("coupon not started");
+            return "coupon not started";
         }
         if (coupon.getValidEndTime() != null && coupon.getValidEndTime().isBefore(now)) {
-            throw new IllegalArgumentException("coupon expired");
+            return "coupon expired";
         }
-        if (orderAmount == null || orderAmount < coupon.getThresholdAmount()) {
-            throw new IllegalArgumentException("coupon threshold not reached");
+        if (orderAmount == null || coupon.getThresholdAmount() == null || orderAmount < coupon.getThresholdAmount()) {
+            return "coupon threshold not reached";
         }
-        validateCouponScope(coupon, packageSnapshot);
+        return couponScopeError(coupon, packageSnapshot);
     }
 
     private String resolveReleaseStatus(UserCouponEntity coupon, LocalDateTime now) {
@@ -200,27 +215,19 @@ public class CouponService {
         return CouponStatusConstants.UNUSED;
     }
 
-    private void validateCouponScope(UserCouponEntity coupon, PackageTradeSnapshot packageSnapshot) {
+    private String couponScopeError(UserCouponEntity coupon, PackageTradeSnapshot packageSnapshot) {
         if (packageSnapshot == null) {
-            throw new IllegalArgumentException("package snapshot required");
+            return "package snapshot required";
         }
         String scopeType = normalizeScopeType(coupon.getScopeType());
-        if (CouponScopeConstants.ALL.equals(scopeType)) {
-            return;
-        }
-        if (CouponScopeConstants.SHOP.equals(scopeType)) {
-            if (coupon.getScopeShopId() == null || !coupon.getScopeShopId().equals(packageSnapshot.getShopId())) {
-                throw new IllegalArgumentException("coupon scope not matched");
-            }
-            return;
-        }
-        if (CouponScopeConstants.PACKAGE.equals(scopeType)) {
-            if (coupon.getScopePackageId() == null || !coupon.getScopePackageId().equals(packageSnapshot.getPackageId())) {
-                throw new IllegalArgumentException("coupon scope not matched");
-            }
-            return;
-        }
-        throw new IllegalArgumentException("coupon scope invalid");
+        return switch (scopeType) {
+            case CouponScopeConstants.ALL -> null;
+            case CouponScopeConstants.SHOP -> coupon.getScopeShopId() != null
+                    && coupon.getScopeShopId().equals(packageSnapshot.getShopId()) ? null : "coupon scope not matched";
+            case CouponScopeConstants.PACKAGE -> coupon.getScopePackageId() != null
+                    && coupon.getScopePackageId().equals(packageSnapshot.getPackageId()) ? null : "coupon scope not matched";
+            default -> "coupon scope invalid";
+        };
     }
 
     private void validateScopeConfig(String rawScopeType, Long scopeShopId, Long scopePackageId) {

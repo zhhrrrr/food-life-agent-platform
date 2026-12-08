@@ -58,6 +58,10 @@ async function toggleFavorite() {
   finally { favoriting.value = false }
 }
 
+function updateFavorite(shop: number, favorite: boolean) {
+  if (homepage.value?.shop.id === shop) homepage.value.favorite = favorite
+}
+
 async function placeOrder(create: () => Promise<{ orderNo: string } | undefined>) {
   if (ordering.value) return
   if (!Number.isInteger(quantity.value) || quantity.value < 1 || quantity.value > 5) {
@@ -163,7 +167,7 @@ watch(shopId, () => { quantity.value = 1; teamId.value = ''; void load() }, { im
         </section>
 
         <aside class="detail-sidebar">
-          <AgentDock :homepage="homepage" />
+          <AgentDock :homepage="homepage" @favorite="updateFavorite" />
           <section class="review-panel">
             <div class="section-head">
               <div>

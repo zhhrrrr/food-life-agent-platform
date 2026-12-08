@@ -1,9 +1,11 @@
 import pytest
 
 from app.core.config import Settings
+from app.memory.query_context import build_query_context
+from app.memory.session_memory import SessionTurn
 from app.rag.reranker import RerankResult
-from app.rag.retriever import RagRetriever
-from app.recommend.chain import RecommendChain, _fallback_rewrite
+from app.rag.retriever import RagRetriever, RetrievalResult
+from app.recommend.chain import IntentEvidence, RecommendChain, RecommendQueryRewrite, _fallback_rewrite
 from app.search.schemas import SearchDocument, SearchFilters, SearchHit
 
 
@@ -193,3 +195,127 @@ def test_fully_parsed_generic_discovery_skips_redundant_model_rewrite(monkeypatc
     assert calls == []
     chain.rewrite_query("推荐雨后小馆的套餐")
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("message,kind,minimum,maximum", [
+    ("推荐一个套餐，三个人，人均八十，不吃辣", "per_person", None, 80),
+    ("这次改成总共两百五，不吃海鲜", "total", None, 250),
+    ("推荐套餐，总预算二百到三百元", "total", 200, 300),
+    ("每人八十到一百二十块", "per_person", 80, 120),
+    ("套餐预算不超过两百元", "package", None, 200),
+    ("人均一百元以上", "per_person", 100, None),
+    ("预算为 ２５０ 元", "unspecified", None, 250),
+    ("三百以内的套餐", "package", None, 300),
+    ("每人别超过八十", "per_person", None, 80),
+    ("预算两百，顺便看看能否用五十元券", "unspecified", None, 200),
+    ("推荐套餐，预算改成两百", "package", None, 200),
+    ("预算从三百改成两百", "unspecified", None, 200),
+    ("这次预算两百，不是之前的三百元", "unspecified", None, 200),
+])
+def test_budget_uses_the_amount_and_scope_in_the_current_request(message, kind, minimum, maximum):
+    budget = RecommendChain(Settings()).rewrite_query(message).budget
+    assert budget is not None
+    assert (budget.budget_type, budget.min_yuan, budget.max_yuan) == (kind, minimum, maximum)
+
+
+def test_group_size_ranges_and_package_ids_are_not_budgets():
+    chain = RecommendChain(Settings())
+    rewrite = chain.rewrite_query("推荐适合3到4人、评分4.5分以上的套餐")
+    assert rewrite.budget is None
+    assert rewrite.party_size is None
+    assert chain.rewrite_query("比较套餐1001到1003").budget is None
+
+
+def test_current_dining_conditions_replace_conflicting_history_and_model_terms(monkeypatch):
+    previous = SessionTurn(
+        user="两个人吃川菜，人均一百五，要微辣，不吃花生，推荐套餐",
+        intent="recommend",
+        session_constraints={
+            "budget": {"max_yuan": 150, "budget_type": "per_person"},
+            "party_size": 2,
+            "cuisines": ["川菜"],
+            "dietary_requirements": ["微辣", "避免花生"],
+        },
+    )
+    message = "这次改成三人吃粤菜，总共两百五，不吃辣，不吃海鲜"
+    model_rewrite = RecommendQueryRewrite(
+        search_query=previous.user,
+        capabilities=["package_recommendation"],
+        dietary_requirements=["微辣", "避免花生"],
+        budget={"max_yuan": 150, "budget_type": "per_person"},
+        party_size=2,
+        evidence=[
+            IntentEvidence(field="dietary_requirement", value="微辣", evidence_span="要微辣",
+                           source="conversation_context"),
+            IntentEvidence(field="dietary_requirement", value="避免花生", evidence_span="不吃花生",
+                           source="conversation_context"),
+        ],
+        reason="rewrote the previous conditions",
+    )
+    monkeypatch.setattr("app.recommend.chain.invoke_structured_output_with_fallback",
+                        lambda **kwargs: model_rewrite)
+
+    class Retriever:
+        def retrieve(self, agent, query, **kwargs):
+            assert kwargs["filters"].max_item_price_cents == 25000
+            assert kwargs["filters"].max_avg_price_cents == 8333
+            assert "要微辣" not in query and "要微辣" not in kwargs["original_query"]
+            return RetrievalResult(agent=agent, query=query)
+
+    result = RecommendChain(Settings(), retriever=Retriever()).run(
+        message, session_history=[previous],
+        memory_context={"profile": {"budget": {"max_yuan": 180}, "favorite": ["火锅"],
+                                    "allergy": ["鸡蛋"]}},
+    )
+    assert result.session_constraints["party_size"] == 3
+    assert result.session_constraints["cuisines"] == ["粤菜"]
+    assert set(result.session_constraints["dietary_requirements"]) == {
+        "不辣", "避免海鲜", "避免花生", "过敏禁忌鸡蛋",
+    }
+    rewrite = RecommendChain(Settings()).rewrite_query(message, build_query_context(message, [previous]))
+    assert all(item.value != "微辣" for item in rewrite.evidence)
+
+
+def test_fresh_package_recommendation_with_temporary_restrictions_runs_retrieval():
+    class Retriever:
+        def retrieve(self, agent, query, **kwargs):
+            assert "package_recommendation" in kwargs["capabilities"]
+            return RetrievalResult(agent=agent, query=query, hits=[
+                SearchHit(id="item-1", title="三人海鲜套餐", content="适合三人", source="food_package_index"),
+                SearchHit(id="item-3", title="三人麻辣套餐", content="适合三人", source="food_package_index"),
+                SearchHit(id="item-2", title="三人清淡套餐", content="适合三人",
+                          source="food_package_index"),
+            ])
+
+    result = RecommendChain(Settings(), retriever=Retriever()).run(
+        "推荐适合三人的套餐，人均八十，今晚不吃海鲜也不吃辣")
+    assert [hit["id"] for hit in result.context] == ["item-2"]
+    assert result.session_constraints["party_size"] == 3
+    assert "避免海鲜" in result.session_constraints["dietary_requirements"]
+
+
+def test_recommendation_excludes_conflicting_declared_package_servings():
+    class Retriever:
+        def retrieve(self, agent, query, **kwargs):
+            return RetrievalResult(agent=agent, query=query, hits=[
+                SearchHit(id="item-1", title="双人套餐", content="清淡", source="food_package_index"),
+                SearchHit(id="item-2", title="2-4人套餐", content="清淡", source="food_package_index"),
+                SearchHit(id="item-3", title="招牌套餐", content="建议四人用餐", source="food_package_index"),
+            ])
+
+    result = RecommendChain(Settings(), retriever=Retriever()).run("推荐三人用餐的清淡套餐")
+    assert [hit["id"] for hit in result.context] == ["item-2"]
+
+
+def test_explicit_allergy_correction_does_not_leave_the_old_exclusion_in_search():
+    previous = SessionTurn(
+        user="推荐适合我的餐厅",
+        intent="recommend",
+        session_constraints={"dietary_requirements": ["过敏禁忌花生"]},
+    )
+    result = RecommendChain(Settings()).rewrite_query(
+        "我不再对花生过敏，再推荐餐厅",
+        build_query_context("我不再对花生过敏，再推荐餐厅", [previous]),
+    )
+    assert result.dietary_requirements == []
+    assert "过敏禁忌花生" not in result.search_query

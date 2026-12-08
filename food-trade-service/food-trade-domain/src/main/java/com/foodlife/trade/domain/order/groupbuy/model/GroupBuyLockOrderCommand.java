@@ -12,6 +12,7 @@ public class GroupBuyLockOrderCommand implements Serializable {
     private Integer quantity;
     private String requestId;
     private Long expectedUnitPrice;
+    private boolean requirePositivePayAmount;
     private Long expectedActivityId;
     private String requestFingerprint;
 

@@ -33,15 +33,37 @@ class MultiPurchaseIdempotencyTest {
 
     @Test void groupReplayDoesNotLockAnotherSeatOrPublishAnotherOrder() {
         GroupBuyLockOrderCommand c = groupCommand();
+        c.setExpectedUnitPrice(0L);
+        c.setRequirePositivePayAmount(true);
         DiningOrderEntity order = new DiningOrderEntity();
         order.setId(41L); order.setUserId(7L); order.setTradeType("GROUP_BUY"); order.setOrderStatus("WAIT_PAY");
-        order.setRequestFingerprint(TradeRequestIdentity.fingerprint("GROUP_BUY", 1L, 1, "GBT1", 12000L, 3L));
+        order.setRequestFingerprint(TradeRequestIdentity.fingerprint("GROUP_BUY", 1L, 1, "GBT1", 0L, 3L));
         GroupBuyOrderListEntity member = new GroupBuyOrderListEntity(); member.setTeamId("GBT1"); member.setActivityId(3L);
         when(orders.findOrderByRequestIdAndUserId("confirmed-group", 7L)).thenReturn(order);
         when(groups.queryOrderListByOrderIdAndUserId(41L, 7L)).thenReturn(member);
         assertEquals(41L, service.createGroupBuyOrder(c).getOrderId());
         assertEquals(41L, service.createGroupBuyOrder(c).getOrderId());
         verifyNoInteractions(groupLock);
+    }
+
+    @Test void newZeroPriceRecoveryDoesNotLockAGroupSeatOrReserveSeckillStock() {
+        GroupBuyLockOrderCommand group = groupCommand();
+        group.setExpectedUnitPrice(0L);
+        group.setRequirePositivePayAmount(true);
+        assertThrows(IllegalArgumentException.class, () -> service.createGroupBuyOrder(group));
+        verifyNoInteractions(groupLock, groups);
+
+        ISeckillRepository repository = mock(ISeckillRepository.class);
+        ISeckillStockRepository stocks = mock(ISeckillStockRepository.class);
+        SeckillOrderService seckill = new SeckillOrderService(repository, stocks, orders, null, null, null, null);
+        SeckillOrderCommand request = new SeckillOrderCommand();
+        request.setUserId(7L); request.setActivityId(9L); request.setQuantity(1);
+        request.setRequestId("confirmed-seckill"); request.setExpectedUnitPrice(0L);
+        request.setRequirePositivePayAmount(true);
+        assertThrows(IllegalArgumentException.class, () -> seckill.createSeckillOrderRequest(request));
+        verifyNoInteractions(stocks);
+        verify(repository, never()).queryActivityById(any());
+        verify(repository, never()).saveSeckillOrderRequestAndMessage(any(), any());
     }
 
     @Test void groupReplayRejectsChangedTeamOrPrice() {
@@ -61,10 +83,11 @@ class MultiPurchaseIdempotencyTest {
         ISeckillStockRepository stocks = mock(ISeckillStockRepository.class);
         SeckillOrderService seckill = new SeckillOrderService(repository, stocks, orders, null, null, null, null);
         SeckillOrderCommand c = new SeckillOrderCommand(); c.setUserId(7L); c.setActivityId(9L); c.setQuantity(1);
-        c.setRequestId("confirmed-seckill"); c.setExpectedUnitPrice(9900L);
+        c.setRequestId("confirmed-seckill"); c.setExpectedUnitPrice(0L);
+        c.setRequirePositivePayAmount(true);
         String requestNo = TradeRequestIdentity.seckillRequestNo(7L, "confirmed-seckill");
         SeckillOrderRequestEntity request = new SeckillOrderRequestEntity(); request.setRequestNo(requestNo);
-        request.setRequestStatus("INIT"); request.setRequestFingerprint(TradeRequestIdentity.fingerprint("SECKILL", 9L, 1, 9900L));
+        request.setRequestStatus("INIT"); request.setRequestFingerprint(TradeRequestIdentity.fingerprint("SECKILL", 9L, 1, 0L));
         when(repository.querySeckillOrderRequest(requestNo)).thenReturn(request);
         assertEquals(requestNo, seckill.createSeckillOrderRequest(c).getRequestNo());
         assertEquals(requestNo, seckill.createSeckillOrderRequest(c).getRequestNo());

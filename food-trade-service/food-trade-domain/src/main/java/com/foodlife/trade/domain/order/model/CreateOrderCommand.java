@@ -14,4 +14,6 @@ public class CreateOrderCommand implements Serializable {
     private String requestId;
     private String requestFingerprint;
     private Long expectedUnitPrice;
+    private Long expectedPayAmount;
+    private boolean requirePositivePayAmount;
 }

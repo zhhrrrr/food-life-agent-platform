@@ -42,6 +42,7 @@ class ReadTaskExecutor:
         authorization: str,
         session_history: list[object],
         memory_context_by_agent: Mapping[str, dict],
+        user_message: str = "",
     ) -> dict[str, TaskResult]:
         pool = get_tool_pool(self.max_parallel_tasks, namespace="agent")
         future_by_task: dict[Future[TaskResult], AgentTask] = {}
@@ -51,7 +52,7 @@ class ReadTaskExecutor:
             deadline = monotonic() + task.timeout_seconds
             try:
                 future = pool.submit(partial(self._execute_task, task, completed, authorization,
-                                             session_history, memory_context_by_agent, deadline))
+                                             session_history, memory_context_by_agent, deadline, user_message))
             except RuntimeError as exc:
                 wave_results[task.id] = TaskResult(task_id=task.id, agent=task.agent,
                     status="failed", attempts=0, error=f"agent worker unavailable: {exc}")
@@ -110,6 +111,7 @@ class ReadTaskExecutor:
         session_history: list[object],
         memory_context_by_agent: Mapping[str, dict],
         deadline: float,
+        user_message: str = "",
     ) -> TaskResult:
         spec = self.registry.get(task.capability)
         if spec is None or spec.agent != task.agent:
@@ -118,6 +120,7 @@ class ReadTaskExecutor:
             raise ValueError("controlled workflows cannot run in the retrying read executor")
         state = {
             "message": task.objective,
+            "user_message": user_message,
             "memory_context": memory_context_by_agent.get(task.agent, {}),
             "authorization": authorization,
             "session_history": session_history,

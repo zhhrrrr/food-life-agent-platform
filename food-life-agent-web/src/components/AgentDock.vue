@@ -15,6 +15,7 @@ import type { ShopHomepage } from '../types/shop'
 const props = defineProps<{
   homepage?: ShopHomepage | null
 }>()
+const emit = defineEmits<{ favorite: [shopId: number, favorite: boolean] }>()
 
 const auth = useAuthStore()
 const input = ref('')
@@ -57,13 +58,18 @@ const needsParentSync = computed(() => agentRun.value?.interrupt?.type === 'trad
   && ['completed', 'failed', 'rejected', 'expired', 'stale', 'clarification'].includes(trade.value?.status || ''))
 const previewLabels: Record<string, string> = {
   package_id: '套餐编号', package_name: '套餐名称', quantity: '数量', unit_price_cents: '单价',
-  estimated_total_cents: '优惠前估算', user_coupon_id: '优惠券编号', amount_note: '金额说明',
+  estimated_total_cents: '优惠前金额', discount_amount_cents: '优惠金额', payable_amount_cents: '预计应付',
+  user_coupon_id: '优惠券编号', amount_note: '金额说明',
   order_id: '订单编号', order_status: '订单状态', pay_amount_cents: '订单金额', refund_reason: '退款原因',
+  shop_id: '店铺编号', shop_name: '店铺名称', review_score: '评分', review_content: '评价内容', redeem_note: '核销说明',
   trade_type: '购买方式', activity_id: '活动编号', group_mode: '开团或参团', team_id: '团队编号',
   target_count: '成团人数', remaining_count: '剩余名额', valid_end_time: '截止时间', group_note: '成团说明',
   stock_note: '库存说明', user_take_limit: '限购数量', pay_order_no: '支付单号', pay_status: '支付状态',
 }
-const actionLabels: Record<string, string> = { create: '创建订单', pay: '支付宝沙箱支付', cancel: '取消订单', refund: '申请退款', sync_payment: '核对支付宝支付结果' }
+const actionLabels: Record<string, string> = {
+  create: '创建订单', pay: '支付宝沙箱支付', cancel: '取消订单', refund: '申请退款', sync_payment: '核对支付宝支付结果',
+  favorite_shop: '收藏店铺', review_order: '发布评价', redeem_order: '到店核销（本地）',
+}
 const previewRows = computed(() => Object.entries(trade.value?.interrupt?.preview || {})
   .filter(([, value]) => value !== null && value !== '')
   .map(([key, value]) => ({ label: previewLabels[key] || key, value: key.endsWith('_cents') && typeof value === 'number' ? `¥${(value / 100).toFixed(2)}` : key === 'trade_type' ? typeLabels[String(value)] || String(value) : key === 'group_mode' ? value === 'open' ? '开团' : '参团' : String(value) })))
@@ -79,6 +85,12 @@ function applyResult(result: AgentResponse, recordMessage = true, preserveRetry 
   runId.value = result.run_id
   agentRun.value = result
   trade.value = result.trade || null
+  const completedAction = result.trade
+  const data = completedAction?.result?.data
+  if (!preserveRetry && completedAction?.action === 'favorite_shop' && completedAction.status === 'completed'
+      && typeof data?.shopId === 'number' && data.shopId === props.homepage?.shop.id && typeof data.favorite === 'boolean') {
+    emit('favorite', data.shopId, data.favorite)
+  }
   paymentStatus.value = ''
   if (recordMessage) messages.value.push({ role: 'assistant', text: result.response })
   if (!preserveRetry && !['running', 'pausing'].includes(result.execution_status)) retryBody.value = null
@@ -314,14 +326,17 @@ async function checkPayment() {
 
 const hints = computed(() => {
   if (!props.homepage) {
-    return ['今晚想吃什么', '找高性价比套餐', '看看我的订单']
+    return ['今晚想吃什么', '找高性价比套餐', '看看我的订单', '查看我的收藏店铺', '评价订单', '到店核销订单']
+      .map(message => ({ label: message, message }))
   }
   const shop = props.homepage.shop
   const pack = props.homepage.packages[0]
   return [
-    `${shop.name} 适合几人吃`,
-    pack ? `${pack.name} 怎么买划算` : '附近还有哪些套餐',
-    props.homepage.favorite ? '查看我的收藏店铺' : '收藏这家店',
+    { label: `${shop.name} 适合几人吃`, message: `推荐店铺${shop.id}适合不同人数的套餐` },
+    { label: pack ? `${pack.name} 怎么买划算` : '附近还有哪些套餐',
+      message: pack ? `套餐${pack.id}怎么买划算` : '附近还有哪些套餐' },
+    props.homepage.favorite ? { label: '查看我的收藏店铺', message: '查看我的收藏店铺' }
+      : { label: '收藏这家店', message: `收藏店铺${shop.id}` },
   ]
 })
 </script>
@@ -335,9 +350,9 @@ const hints = computed(() => {
     </div>
     <p>帮你挑套餐、比价格、跟进订单状态。</p>
     <div class="agent-dock__chips">
-      <button v-for="hint in hints" :key="hint" type="button" :disabled="busy" @click="send(hint)">
+      <button v-for="hint in hints" :key="hint.message" type="button" :disabled="busy || parentWaiting || !!retryBody" @click="send(hint.message)">
         <el-icon><MagicStick /></el-icon>
-        {{ hint }}
+        {{ hint.label }}
       </button>
     </div>
     <div v-if="messages.length === 0 && !busy" class="agent-empty">
@@ -363,21 +378,24 @@ const hints = computed(() => {
     </div>
     <div v-if="trade?.result?.data" class="agent-result">
       <p v-if="trade.action === 'create' && trade.status === 'completed'">订单编号：{{ trade.result.data.orderId }}<template v-if="typeof trade.result.data.payAmount === 'number'">，应付金额：¥{{ (trade.result.data.payAmount / 100).toFixed(2) }}</template></p>
-      <el-button v-if="trade.action === 'create' && trade.status === 'completed'" :disabled="busy" @click="send(`支付订单${trade.result.data.orderId}`)">支付宝沙箱支付</el-button>
+      <el-button v-if="trade.action === 'create' && trade.status === 'completed' && trade.result.data.payAmount !== 0" :disabled="busy" @click="send(`支付订单${trade.result.data.orderId}`)">支付宝沙箱支付</el-button>
       <el-button v-if="paymentForm" :disabled="busy" @click="openCheckout">打开支付宝沙箱收银台</el-button>
       <el-button v-if="paymentNo" :disabled="busy" @click="checkPayment">查询支付结果</el-button>
       <el-button v-if="paymentNo" :disabled="busy" @click="send(`同步支付单${paymentNo}`)">向支付宝核对结果</el-button>
       <p v-if="paymentStatus">支付状态：{{ paymentStatus }}</p>
+      <p v-if="trade.action === 'refund' && trade.result.data.orderStatus === 'REFUNDED'">退款状态：已退款</p>
       <p v-if="awaitingResult">秒杀请求单号：{{ trade.result.data.requestNo }}，尚未生成订单。</p>
       <p v-if="awaitingResult && pollingPhase === 'polling'">正在自动查询秒杀结果，请稍候。</p>
       <p v-if="awaitingResult && pollingPhase === 'paused'">自动查询已暂停，返回页面或恢复协作任务后继续。</p>
       <p v-if="awaitingResult && pollingPhase === 'timed_out'">暂未取得最终结果，自动查询已结束。可手动刷新，无需重复购买。</p>
       <el-button v-if="awaitingResult" :disabled="busy" @click="recover()">刷新秒杀请求结果</el-button>
+      <details v-if="trade.action === 'query'"><summary>查询结果</summary><pre>{{ JSON.stringify(trade.result.data, null, 2) }}</pre></details>
+    </div>
+    <div v-if="purchaseOptions.length" class="agent-result">
       <div v-for="option in purchaseOptions" :key="option.message" class="agent-option">
         <p>{{ typeLabels[option.trade_type] }}：¥{{ (option.price_cents / 100).toFixed(2) }}。{{ option.conditions }}<span v-if="!option.matches_preferences">（不满足当前预算或等待偏好）</span></p>
-        <el-button :disabled="busy" @click="send(option.message)">选择{{ typeLabels[option.trade_type] }}</el-button>
+        <el-button :disabled="busy || parentWaiting || !!retryBody" @click="send(option.message)">选择{{ typeLabels[option.trade_type] }}</el-button>
       </div>
-      <details v-if="trade.action === 'query'"><summary>查询结果</summary><pre>{{ JSON.stringify(trade.result.data, null, 2) }}</pre></details>
     </div>
     <div v-if="recoverable || needsParentSync || parentPaused || (busy && runId) || retryBody" class="agent-actions">
       <el-button v-if="recoverable" :disabled="busy" @click="recover()">恢复并核对交易结果</el-button>

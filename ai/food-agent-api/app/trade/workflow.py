@@ -69,11 +69,12 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
         intent = TradeIntent.model_validate(state["intent"])
         missing = missing_fields(intent)
         if intent.action == "unknown":
-            return {"status": "clarification", "response": "请明确一个交易操作：查询订单、下单、支付、取消订单或申请退款。"}
+            return {"status": "clarification", "response": "请明确一个操作，例如查询订单、下单、退款、收藏店铺、评价订单或到店核销。"}
         if missing:
             labels = {"package_id": "套餐ID", "quantity": "购买数量", "order_id": "订单ID", "refund_reason": "退款原因",
                       "trade_type": "购买方式（普通、拼团或秒杀）", "group_mode": "开团还是参团", "team_id": "拼团队伍ID",
-                      "activity_id": "秒杀活动ID", "request_no": "秒杀请求单号", "pay_order_no": "支付单号"}
+                      "activity_id": "秒杀活动ID", "request_no": "秒杀请求单号", "pay_order_no": "支付单号",
+                      "shop_id": "店铺ID", "review_score": "1至5分的评分", "review_content": "评价内容（以‘内容：’开头）"}
             reply = interrupt({"type": "parameters", "action": intent.action, "missing_fields": missing,
                                "message": "请补充：" + "、".join(labels[field] for field in missing)})
             try:
@@ -95,6 +96,17 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
     def prepare(state: TradeState, runtime: Runtime[TradeRuntime]):
         intent = TradeIntent.model_validate(state["intent"])
         auth = runtime.context["authorization"]
+        if intent.action == "list_favorites":
+            result = purchase.read("trade_list_favorite_shops", auth)
+            data = result.data if result.has_data and isinstance(result.data, dict) else {}
+            shops = data.get("shops")
+            if not isinstance(shops, list):
+                return {"status": "failed", "response": result.message or "暂时无法查询收藏店铺。"}
+            names = [f"{shop['shopName']}（店铺{shop['shopId']}）" for shop in shops
+                     if isinstance(shop, dict) and shop.get("shopName") and shop.get("shopId")]
+            response = "最近收藏的店铺：\n" + "\n".join(names) if names else "你还没有收藏店铺。"
+            return {"status": "completed", "result": ActionResult(status="success", data=data).model_dump(),
+                    "response": response}
         if intent.action == "query":
             result = purchase.query(intent, auth)
             return {"status": "completed" if result.has_data else "failed", "result": result.model_dump(),
@@ -111,12 +123,21 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
                     ("human", json.dumps({"preferences": intent.model_dump(), "comparison": data}, ensure_ascii=False))])
             return {"status": "completed", "result": ActionResult(status="success", data=data).model_dump(), "response": answer.answer.answer}
         params = intent.model_dump()
-        if intent.action == "create":
+        if intent.action == "favorite_shop":
+            result = purchase.read("trade_get_shop_homepage", auth, shop_id=intent.shop_id)
+            shop = result.data.get("shop") if result.has_data and isinstance(result.data, dict) else None
+            if not isinstance(shop, dict) or shop.get("id") != intent.shop_id:
+                return {"status": "failed", "response": result.message or "未找到要收藏的店铺。"}
+            preview = {"shop_id": intent.shop_id, "shop_name": shop.get("name")}
+        elif intent.action == "create":
             try:
                 preview = purchase.preview(intent, auth)
             except PurchaseFactsError as exc:
                 return {"status": "failed", "response": str(exc)}
             params["expected_unit_price"] = preview["unit_price_cents"]
+            if preview["trade_type"] == "NORMAL":
+                params["expected_pay_amount"] = preview["payable_amount_cents"]
+                params["user_coupon_id"] = preview["user_coupon_id"]
             if intent.trade_type == "GROUP_BUY":
                 params["expected_activity_id"] = preview["activity_id"]
         else:
@@ -131,11 +152,16 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
                 order = data.get("order", data)
                 if not isinstance(order, dict):
                     return {"status": "failed", "response": "订单数据格式无效。"}
-                allowed = {"pay": {"WAIT_PAY"}, "cancel": {"WAIT_PAY", "CANCELED"}, "refund": {"PAID"}}
+                allowed = {"pay": {"WAIT_PAY"}, "cancel": {"WAIT_PAY", "CANCELED"}, "refund": {"PAID"},
+                           "review_order": {"USED"}, "redeem_order": {"PAID"}}
                 if order.get("orderStatus") not in allowed[intent.action]:
                     return {"status": "failed", "response": "当前订单状态不支持该操作，请查询订单详情。"}
                 preview = {"order_id": intent.order_id, "order_status": order.get("orderStatus"),
                            "pay_amount_cents": order.get("payAmount"), "refund_reason": intent.refund_reason}
+                if intent.action == "review_order":
+                    preview.update(review_score=intent.review_score, review_content=intent.review_content)
+                elif intent.action == "redeem_order":
+                    preview["redeem_note"] = "请确认已到店消费。此操作使用现有本地核销流程，核销后订单不可再次退款。"
         call = build_action_call(intent.action, params, registry)
         return {"tool_call": call.model_dump(), "preview": preview, "operation_id": uuid4().hex,
                 "confirmation_id": uuid4().hex, "confirmation_expires_at": time.time() + settings.trade_confirmation_ttl_seconds,
@@ -158,8 +184,22 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
         context = ToolContext(authorization=runtime.context["authorization"], approved_call=call,
             operation_id=state["operation_id"], allowed_tool_names=frozenset({call.name}))
 
+        def reconcile_review(intent: TradeIntent) -> ActionResult | None:
+            saved = purchase.read("trade_get_my_order_review", context.authorization, order_id=intent.order_id)
+            if saved.has_data and isinstance(saved.data, dict):
+                if (saved.data.get("orderId") == intent.order_id and saved.data.get("score") == intent.review_score
+                        and saved.data.get("content") == intent.review_content):
+                    return ActionResult(status="success", data=saved.data, message="已核对评价发布结果。")
+                return ActionResult(status="failed", message="该订单已有不同的评价，请查看已发布的内容。")
+            if saved.status != "not_found":
+                return ActionResult(status="uncertain", message="暂时无法核对评价，请稍后恢复原操作。")
+            return None
+
         def perform():
             intent = TradeIntent.model_validate(state["intent"])
+            recovering_review = runtime.context.get("recover", False) and intent.action == "review_order"
+            if recovering_review and (existing := reconcile_review(intent)) is not None:
+                return existing
             if runtime.context.get("recover", False) and intent.action in {"pay", "cancel", "refund"}:
                 current = purchase.read("trade_get_order", context.authorization, order_id=intent.order_id)
                 if current.has_data and isinstance(current.data, dict):
@@ -172,6 +212,9 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
                             refunded = order["orderStatus"] == "REFUNDED"
                             data["payStatus"] = "REFUNDED" if refunded else "SUCCESS"
                             message = "订单已退款，无需继续支付。" if refunded else "已从Java订单核对支付成功。"
+                        elif intent.action == "refund":
+                            data["orderStatus"] = "REFUNDED"
+                            message = "已从交易服务核对订单退款完成。"
                         return ActionResult(status="success", data=data, message=message)
             # Check facts again after the human pause, before any side effect.
             # Recovery reuses an already submitted operation and must reach Java's idempotency logic.
@@ -184,8 +227,11 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
                     if any(preview.get(key) != state["preview"].get(key) for key in
                            ("trade_type", "package_id", "activity_id", "team_id", "group_mode", "unit_price_cents")):
                         return ActionResult(status="stale", message="套餐价格已变化，请重新预览并确认。")
-                elif intent.action == "sync_payment":
-                    pass  # Read-only reconciliation of the exact confirmed payment number.
+                    confirmed_amount = state["preview"].get("payable_amount_cents", state["preview"].get("estimated_total_cents"))
+                    if preview["payable_amount_cents"] != confirmed_amount:
+                        return ActionResult(status="stale", message="订单应付金额已变化，请重新预览并确认。")
+                elif intent.action in {"sync_payment", "favorite_shop"}:
+                    pass  # The payment or shop identifier is fixed by the confirmed tool call.
                 else:
                     fresh = purchase.read("trade_get_order", context.authorization, order_id=intent.order_id)
                     if not fresh.has_data or not isinstance(fresh.data, dict):
@@ -198,7 +244,10 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
             runtime.context["lease_check"]()
             execution = executor.execute([call], context)[0]
             if execution.succeeded:
-                return execution.result
+                result = execution.result
+                if recovering_review and result.status == "failed" and result.message == "order already reviewed":
+                    return reconcile_review(intent) or ActionResult(status="uncertain", message="暂时无法核对评价，请稍后恢复原操作。")
+                return result
             if execution.status == "uncertain":
                 return ActionResult(status="uncertain", message="交易结果未确认，请恢复同一工作流核对原操作。")
             if execution.status == "missing_authorization":
@@ -209,7 +258,8 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
                                  perform, recover=runtime.context.get("recover", False))
         responses = {"create": "订单已创建，可继续发起支付宝沙箱支付。", "pay": "已生成支付宝沙箱收银台，请在收银台完成支付；支付状态以服务端查询为准。",
                      "cancel": "订单取消操作已完成。", "refund": "退款申请已由交易服务处理，请以返回的退款状态和支付渠道结果为准。",
-                     "sync_payment": "已向支付宝核对支付结果，请以返回的支付状态为准。"}
+                     "sync_payment": "已向支付宝核对支付结果，请以返回的支付状态为准。",
+                     "favorite_shop": "已收藏这家店。", "review_order": "评价已发布。", "redeem_order": "订单已核销。"}
         if state["intent"]["action"] == "create" and state["intent"].get("trade_type") == "SECKILL" and result.status == "success":
             if not result.data.get("requestNo"):
                 return {"status": "uncertain", "response": "秒杀提交结果缺少请求单号，请恢复同一工作流。", "result": result.model_dump()}

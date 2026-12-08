@@ -48,6 +48,14 @@ public class ShopReviewRepository implements IShopReviewRepository {
     }
 
     @Override
+    public ShopReviewEntity findActiveReviewByOrderIdAndUserId(Long orderId, Long userId) {
+        return toEntity(shopReviewMapper.selectOne(new LambdaQueryWrapper<ShopReviewPO>()
+                .eq(ShopReviewPO::getOrderId, orderId)
+                .eq(ShopReviewPO::getUserId, userId)
+                .eq(ShopReviewPO::getReviewStatus, 1)));
+    }
+
+    @Override
     @Transactional(rollbackFor = Exception.class)
     public ShopReviewEntity saveReview(ShopReviewEntity review) {
         ShopPO shop = shopMapper.selectById(review.getShopId());

@@ -185,6 +185,10 @@ public class SeckillOrderService {
                 throw new IllegalArgumentException("requestId already used by another order");
             }
         }
+        if (command != null && command.isRequirePositivePayAmount()
+                && command.getExpectedUnitPrice() != null && command.getExpectedUnitPrice() <= 0) {
+            throw new IllegalArgumentException("current payment flow requires a positive order amount");
+        }
         boolean stockOccupied = false;
         SeckillActivityEntity activity = null;
         try {
@@ -350,6 +354,9 @@ public class SeckillOrderService {
         SeckillActivityEntity activity = seckillRepository.queryActivityById(command.getActivityId());
         if (activity == null) {
             throw new IllegalArgumentException("seckill activity not found");
+        }
+        if (command.isRequirePositivePayAmount() && activity.getSeckillPrice() <= 0) {
+            throw new IllegalArgumentException("current payment flow requires a positive order amount");
         }
         if (command.getExpectedUnitPrice() != null && !command.getExpectedUnitPrice().equals(activity.getSeckillPrice())) {
             throw new IllegalArgumentException("seckill price changed; preview and confirm again");

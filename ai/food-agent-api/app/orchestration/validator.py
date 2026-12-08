@@ -5,6 +5,7 @@ from collections import Counter, deque
 from app.memory.entities import explicit_ids
 from app.orchestration.models import ExecutionPlan
 from app.orchestration.registry import resolve_capability
+from app.trade.product_intent import PRODUCT_ACTIONS
 
 
 class PlanValidationError(ValueError):
@@ -51,9 +52,9 @@ def validate_plan(
         if spec.execution == "workflow" and task.max_attempts != 1:
             raise PlanValidationError("controlled trade workflows cannot use worker retries")
         intent = task.trade_intent
-        actions = {"trade.query": {"query"}, "trade.advise": {"advise"},
+        actions = {"trade.query": {"query"}, "trade.advise": {"advise"}, "trade.product": PRODUCT_ACTIONS | {"unknown"},
                    "trade.workflow": {"create", "pay", "cancel", "refund", "sync_payment"}}
-        if ((task.capability in {"trade.advise", "trade.workflow"} and intent is None)
+        if ((task.capability in {"trade.advise", "trade.workflow", "trade.product"} and intent is None)
                 or (intent is not None and intent.action not in actions.get(task.capability, set()))):
             raise PlanValidationError("trade intent action must match its capability")
         if (task.capability == "trade.query" and intent is not None

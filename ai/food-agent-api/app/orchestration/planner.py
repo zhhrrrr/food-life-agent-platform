@@ -31,8 +31,9 @@ from app.orchestration.validator import (
     validate_plan,
     validate_replan,
 )
-from app.trade.intent import explicit_quantities, parse_intent, quantity_mentioned
+from app.trade.intent import TradeIntent, explicit_quantities, parse_intent, quantity_mentioned
 from app.trade.policy import detect_trade_mutation
+from app.trade.product_intent import parse_product_slots
 
 logger = logging.getLogger("food_agent.orchestration.planner")
 
@@ -103,6 +104,11 @@ ORDER_STATUS_EXPLANATION_MARKERS = (
     "状态说明",
     "有哪些状态",
 )
+NEGATED_TRANSACTION = re.compile(
+    r"(?:不要|别|不想|暂不|不需要|不用|禁止|不(?!能)|无需)[^，,。；;\n]{0,12}"
+    r"(?:下单|购买|买|支付|付款|取消|退款|开团|参团|执行|操作)"
+)
+READ_REQUEST = re.compile(r"^(?:只|仅|先|请|帮我|麻烦|就|单纯)*\s*(?:查|看|比较|对比|推荐|说明|解释|告诉我)")
 
 
 class DynamicPlanner:
@@ -128,8 +134,25 @@ class DynamicPlanner:
         history: list[SessionTurn] | None = None,
     ) -> ExecutionPlan:
         session_history = history or []
+        product = parse_product_slots(message)
+        if product is not None:
+            task = AgentTask(id="product_operation", agent="trade", capability="trade.product",
+                             objective=message, trade_intent=TradeIntent.model_validate(product))
+            return validate_plan(ExecutionPlan(run_id=uuid4().hex, goal=message, tasks=[task],
+                                               confidence=1, reason="explicit product command", source="rules"))
         if simple_general_answer(message) is not None:
             return validate_plan(_single_plan(message, "general", 1.0, "greeting", "rules"))
+
+        if NEGATED_TRANSACTION.search(message):
+            clauses = [clause.strip() for clause in re.split(r"[，,。；;！？!?\n]", message)]
+            read_request = "，".join(clause for clause in clauses if READ_REQUEST.match(clause)
+                                     and not NEGATED_TRANSACTION.search(clause)
+                                     and not detect_trade_mutation(clause))
+            if read_request:
+                plan = self._validate_or_general(_rules_plan(read_request, session_history), read_request)
+                if all(task.capability != "trade.workflow" for task in plan.tasks):
+                    return plan.model_copy(update={"goal": message})
+            return validate_plan(_single_plan(message, "general", 0.4, "negated transaction requires semantic clarification", "rules"))
 
         if not self.settings.llm_router_enabled:
             return self._validate_or_general(_rules_plan(message, session_history), message)
@@ -203,10 +226,6 @@ class DynamicPlanner:
         message: str,
     ) -> ExecutionPlan:
         try:
-            # An unavailable model must not turn a negated action into a transaction.
-            if re.search(r"(?:不要|别|不想|暂不|不需要|不用|禁止|不(?!能)|无需)[^，,。；;\n]{0,12}(?:下单|购买|买|支付|付款|取消|退款|开团|参团|执行|操作)", message):
-                return validate_plan(_single_plan(message, "general", 0.4,
-                    "negated transaction requires semantic clarification", "rules"))
             plan = _include_trade_workflow(plan, message)
             return validate_plan(
                 plan,
@@ -425,6 +444,8 @@ def _materialize_draft(
         objective = task.objective.strip() or goal
         intent = task.trade_intent
         capability = _normalize_capability(task.agent, task.capability)
+        if capability == "trade.product":
+            raise PlanValidationError("product operations require an explicit user command")
         if (intent and capability == "trade.query" and intent.pay_order_no
                 and re.fullmatch(r"(?:请|帮我)?(?:刷新|同步|核对)(?:一下)?支付单[A-Za-z0-9_-]+的?(?:支付)?(?:结果|状态)[。.!！]?", goal.strip())):
             capability = "trade.workflow"
@@ -436,6 +457,8 @@ def _materialize_draft(
             if intent.action == "create" and intent.trade_type == "GROUP_BUY":
                 previous["group_mode"] = None  # An LLM default cannot choose open versus join.
             explicit = parse_intent(goal, previous, Settings(llm_router_enabled=False))
+            if capability == "trade.workflow" and explicit.action == "advise":
+                raise PlanValidationError("a purchase comparison does not request a transaction")
             fields = {key: value for key, value in explicit.model_dump().items()
                       if value is not None and key not in {"action", "query_kind"}}
             if intent.quantity is not None:

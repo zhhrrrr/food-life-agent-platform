@@ -1,5 +1,6 @@
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Event, Lock
+from time import monotonic
 
 import pytest
 from fastapi import HTTPException
@@ -30,9 +31,13 @@ def task(**updates):
     return AgentTask(id="read", agent="recommend", capability="recommend.run", objective="read", **updates)
 
 
-def test_timeout_keeps_capacity_occupied_across_executor_instances():
+def test_timeout_keeps_capacity_occupied_across_executor_instances(monkeypatch):
     release, entered, finished = Event(), Event(), Event()
     calls = []
+    started = monotonic()
+    # Test expiration after the handler starts, independently of thread startup latency.
+    monkeypatch.setattr("app.orchestration.executor.monotonic",
+                        lambda: 1.0 if entered.is_set() or monotonic() - started >= 3 else 0.0)
 
     def blocked(_):
         calls.append("started")
@@ -55,12 +60,16 @@ def test_timeout_keeps_capacity_occupied_across_executor_instances():
         assert finished.wait(5)
 
 
-def test_timed_out_attempt_cannot_start_another_retry():
-    release, finished = Event(), Event()
+def test_timed_out_attempt_cannot_start_another_retry(monkeypatch):
+    release, entered, finished = Event(), Event(), Event()
     calls = []
+    started = monotonic()
+    monkeypatch.setattr("app.orchestration.executor.monotonic",
+                        lambda: 1.0 if entered.is_set() or monotonic() - started >= 3 else 0.0)
 
     def broken(_):
         calls.append("attempt")
+        entered.set()
         assert release.wait(5)
         raise RuntimeError("late error")
 

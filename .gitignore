@@ -28,8 +28,9 @@ Thumbs.db
 .playwright-cli/
 output/playwright/
 
-# Local planning, research and acceptance documents; release contains code only.
+# Local planning, research and acceptance documents
 *.md
+!/README.md
 .superpowers/
 .vscode/
 .env

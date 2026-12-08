@@ -91,6 +91,13 @@ public class ShopReviewDomainService {
                 normalizedPageSize);
     }
 
+    public ShopReviewEntity findMyOrderReview(Long orderId, Long userId) {
+        if (userId == null || orderId == null || orderId <= 0) {
+            throw new IllegalArgumentException("signed-in user and orderId required");
+        }
+        return shopReviewRepository.findActiveReviewByOrderIdAndUserId(orderId, userId);
+    }
+
     @Transactional(rollbackFor = Exception.class)
     public ShopReviewEntity hideMyReview(Long reviewId, Long userId) {
         if (userId == null) {

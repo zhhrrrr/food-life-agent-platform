@@ -11,5 +11,6 @@ public class CreateSeckillOrderRequestDTO implements Serializable {
     private Integer quantity;
     private String requestId;
     private Long expectedUnitPrice;
+    private boolean requirePositivePayAmount;
 
 }

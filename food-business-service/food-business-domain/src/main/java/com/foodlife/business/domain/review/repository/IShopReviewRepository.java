@@ -8,6 +8,8 @@ public interface IShopReviewRepository {
 
     boolean existsByOrderIdAndUserId(Long orderId, Long userId);
 
+    ShopReviewEntity findActiveReviewByOrderIdAndUserId(Long orderId, Long userId);
+
     ShopReviewEntity saveReview(ShopReviewEntity review);
 
     boolean applyReviewCreatedStats(String reviewNo, String messageId);

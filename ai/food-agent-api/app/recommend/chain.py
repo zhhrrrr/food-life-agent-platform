@@ -3,10 +3,12 @@ import logging
 import re
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator
 
 from app.core.config import Settings, get_settings
 from app.llm.structured_output import invoke_structured_output_with_fallback
+from app.memory.conversation import REFERENCE
+from app.memory.entities import LABELS, explicit_ids
 from app.memory.preferences import preference_updates
 from app.memory.query_context import QueryContext, build_query_context
 from app.memory.session_memory import SessionTurn
@@ -20,7 +22,11 @@ from app.rag.chain_models import (
 from app.rag.context_builder import RagContext, build_context, build_template_answer
 from app.rag.retriever import RagRetriever
 from app.recommend.business_facts import PackageCandidateEnricher
-from app.search.schemas import SearchFilters
+from app.recommend.constraints import BUDGET_CLEARED, BudgetConstraint
+from app.recommend.constraints import extract_budget as _extract_budget
+from app.recommend.constraints import extract_party_size as _extract_party_size
+from app.recommend.constraints import party_size_range
+from app.search.schemas import SearchFilters, SearchHit
 from app.trade.gateway_client import TradeGatewayClient
 
 logger = logging.getLogger("food_agent.recommend.chain")
@@ -34,7 +40,6 @@ RecommendCapability = Literal[
     "review_semantic_search",
     "shop_comparison",
 ]
-BudgetType = Literal["per_person", "total", "package", "unspecified"]
 SortPreference = Literal["relevance", "rating", "price_asc", "sales_desc"]
 IntentEvidenceField = Literal[
     "cuisine",
@@ -44,22 +49,6 @@ IntentEvidenceField = Literal[
     "sort_preference",
 ]
 IntentEvidenceSource = Literal["current_query", "conversation_context"]
-
-
-class BudgetConstraint(BaseModel):
-    min_yuan: int | None = Field(default=None, ge=0, le=1_000_000)
-    max_yuan: int | None = Field(default=None, ge=0, le=1_000_000)
-    budget_type: BudgetType = "unspecified"
-
-    @model_validator(mode="after")
-    def validate_range(self) -> "BudgetConstraint":
-        if (
-            self.min_yuan is not None
-            and self.max_yuan is not None
-            and self.min_yuan > self.max_yuan
-        ):
-            raise ValueError("budget minimum must not exceed maximum")
-        return self
 
 
 class IntentEvidence(BaseModel):
@@ -105,6 +94,8 @@ def _no_candidate_message(rewrite: RecommendQueryRewrite) -> str:
             parts.append(f"本次按{label}{budget.min_yuan}元以上筛选。")
     if rewrite.cuisines:
         parts.append("当前菜系要求：" + "、".join(rewrite.cuisines) + "。")
+    if rewrite.party_size is not None:
+        parts.append(f"本次按{rewrite.party_size}人用餐筛选。")
     if rewrite.dietary_requirements:
         parts.append("已保留饮食限制：" + "、".join(rewrite.dietary_requirements) + "。")
         parts.append("商家原料和交叉接触风险尚未核验，请向商家核实后再决定。")
@@ -200,7 +191,7 @@ class RecommendChain:
             "recommend",
             search_query,
             size=5,
-            original_query=query_context.retrieval_query,
+            original_query=rewrite.search_query if query_context.follow_up else query_context.retrieval_query,
             capabilities=list(rewrite.capabilities),
             filters=filters,
             **({"rerank_query": focus} if focus else {}),
@@ -219,10 +210,17 @@ class RecommendChain:
         hits = self.package_enricher.enrich(
             retrieval.hits, filters=filters, sort_by=rewrite.sort_by
         )
-        restrictions = [*query_context.profile.get("allergy", []), *query_context.profile.get("avoid", [])]
-        if restrictions:
-            hits = [hit for hit in hits if not any(term in json.dumps(hit.metadata.get("ingredients", []), ensure_ascii=False)
-                                                   for term in restrictions)]
+        unverified_servings: set[str] = set()
+        if rewrite.party_size is not None:
+            hits, unverified_servings = _filter_package_servings(
+                hits, rewrite.party_size, self.settings.es_index_package
+            )
+        restrictions = _restricted_ingredients(rewrite.dietary_requirements)
+        excluded_terms = list(restrictions)
+        if "不辣" in rewrite.dietary_requirements:
+            excluded_terms.extend(("麻辣", "香辣", "微辣", "中辣", "特辣", "重辣", "辣椒"))
+        if excluded_terms:
+            hits = [hit for hit in hits if not _has_dietary_conflict(hit, excluded_terms)]
         if not hits:
             return AgentChainResult(
                 response=_no_candidate_message(rewrite),
@@ -251,6 +249,10 @@ class RecommendChain:
             chat_model=self.chat_model,
         )
         answer = generation.answer
+        if unverified_servings.intersection(hit.id for hit in evidence.hits):
+            answer = answer.model_copy(update={
+                "answer": answer.answer + "\n部分套餐未标注适用人数，请向商家确认份量。"
+            })
         if restrictions:
             answer = answer.model_copy(update={"answer": answer.answer + "\n已按已知信息考虑饮食限制；候选信息未完整核验原料与交叉接触情况，食用前需向商家确认：" + "、".join(restrictions)})
         reference_dicts = [reference.model_dump() for reference in evidence.references]
@@ -275,24 +277,8 @@ class RecommendChain:
         query_context: QueryContext | None = None,
     ) -> RecommendQueryRewrite:
         context = query_context or build_query_context(message, None)
-        fallback = _fallback_rewrite(message, context.retrieval_query)
         current = _fallback_rewrite(message)
-        if context.follow_up:
-            # One field at a time, newest user statement first. Never parse a
-            # combined JSON prompt where an older amount could win accidentally.
-            inherited_budget = next((budget for line in context.constraint_text.splitlines()
-                                     if (budget := _extract_budget(line)) is not None), None)
-            saved = context.session_constraints.get("budget")
-            if "budget" in context.session_constraints:
-                inherited_budget = BudgetConstraint.model_validate(saved) if saved else None
-            fallback = fallback.model_copy(update={"budget": current.budget or inherited_budget})
-            if re.search(r"不限预算|预算不限|不限制预算|取消预算|不考虑预算", message):
-                fallback = fallback.model_copy(update={"budget": None})
-            inherited = context.session_constraints
-            fallback = fallback.model_copy(update={
-                key: getattr(current, key) or inherited.get(key) or getattr(fallback, key)
-                for key in ("cuisines", "areas", "scenes", "party_size", "dietary_requirements")
-            })
+        fallback = _with_session_constraints(current, context)
         result = fallback if _discovery_query(message, fallback, context.profile) is not None else invoke_structured_output_with_fallback(
             settings=self.settings,
             schema=RecommendQueryRewrite,
@@ -307,14 +293,17 @@ class RecommendChain:
             result,
             fallback,
             current_query=message,
+            current=current,
             conversation_context=context.retrieval_query + "\n" + context.history_prompt if context.follow_up else "",
         )
         profile = context.profile
-        cuisines = current.cuisines or grounded.cuisines or _extract_dictionary_terms(" ".join(profile.get("favorite", [])), _FALLBACK_CUISINE_ALIASES)
-        budget = current.budget or (fallback.budget if context.follow_up else grounded.budget)
+        cuisines = grounded.cuisines or _extract_dictionary_terms(
+            " ".join(profile.get("favorite", [])), _FALLBACK_CUISINE_ALIASES
+        )
+        budget = grounded.budget
         if budget is None and profile.get("budget") and "budget" not in context.session_constraints:
             budget = BudgetConstraint.model_validate(profile["budget"])
-        if re.search(r"不限预算|预算不限|不限制预算|取消预算|不考虑预算", message):
+        if BUDGET_CLEARED.search(message):
             budget = None
         dietary = list(dict.fromkeys([*grounded.dietary_requirements,
                         *["避免" + term for term in profile.get("avoid", [])],
@@ -327,8 +316,28 @@ class RecommendChain:
             capabilities.append("cuisine_filter")
         if budget and "budget_filter" not in capabilities:
             capabilities.append("budget_filter")
-        grounded = grounded.model_copy(update={"cuisines": cuisines, "budget": budget, "dietary_requirements": dietary, "capabilities": capabilities})
-        return grounded.model_copy(update={"search_query": _augment_search_query(grounded.search_query, grounded)})
+        grounded = grounded.model_copy(update={
+            "cuisines": cuisines,
+            "budget": budget,
+            "dietary_requirements": dietary,
+            "capabilities": capabilities,
+        })
+        selected_terms = {
+            "cuisine": grounded.cuisines,
+            "area": grounded.areas,
+            "scene": grounded.scenes,
+            "dietary_requirement": dietary,
+            "sort_preference": [grounded.sort_by],
+        }
+        return grounded.model_copy(update={
+            "search_query": _augment_search_query(grounded.search_query, grounded),
+            "evidence": [
+                item for item in grounded.evidence
+                if _normalize_for_evidence(item.value) in {
+                    _normalize_for_evidence(value) for value in selected_terms[item.field]
+                }
+            ],
+        })
 
 def _fallback_rewrite(
     message: str,
@@ -337,9 +346,7 @@ def _fallback_rewrite(
     query = retrieval_query or message
     cuisines = _extract_dictionary_terms(query, _FALLBACK_CUISINE_ALIASES)
     scenes = _extract_dictionary_terms(query, _FALLBACK_SCENE_ALIASES)
-    dietary_requirements = _extract_dictionary_terms(
-        query, _FALLBACK_DIETARY_ALIASES
-    )
+    dietary_requirements = _extract_dietary_requirements(query)
     areas = _extract_areas(query)
     budget = _extract_budget(query)
     party_size = _extract_party_size(query)
@@ -386,6 +393,59 @@ def _fallback_rewrite(
     )
 
 
+def _with_session_constraints(current: RecommendQueryRewrite, context: QueryContext) -> RecommendQueryRewrite:
+    if not context.follow_up and not context.resolved_entities:
+        return current
+    history = [(line, _fallback_rewrite(line)) for line in context.constraint_text.splitlines() if line.strip()]
+    saved = context.session_constraints
+
+    def inherited(key: str):
+        if key in saved:
+            return saved[key]
+        return next((getattr(turn, key) for _, turn in history if getattr(turn, key)), None)
+
+    budget = current.budget
+    if budget is None and not BUDGET_CLEARED.search(current.search_query):
+        prior_budget = saved["budget"] if "budget" in saved else next(
+            (parsed.budget for line, parsed in history if parsed.budget or BUDGET_CLEARED.search(line)),
+            None,
+        )
+        budget = BudgetConstraint.model_validate(prior_budget) if prior_budget else None
+    query = current.search_query
+    # Preserve the named subject behind an explicit reference when its earlier
+    # wording agrees with the current constraints.
+    if history and context.resolved_entities and REFERENCE.search(query):
+        prior_text, prior_rewrite = history[0]
+        fields = ("budget", "party_size", "cuisines", "areas", "scenes", "dietary_requirements")
+        if not BUDGET_CLEARED.search(query) and all(
+            not getattr(current, field) or not getattr(prior_rewrite, field)
+            or getattr(current, field) == getattr(prior_rewrite, field)
+            for field in fields
+        ):
+            query = f"{prior_text} {query}"
+    ids = explicit_ids(current.search_query)
+    for kind, identifier in context.resolved_entities.items():
+        if kind not in ids:
+            query = f"{query} {LABELS[kind]}ID：{identifier}"
+    capabilities = current.capabilities
+    if history and not any(marker in query for marker in ("套餐", "商家", "餐厅", "饭店", "餐馆")):
+        last_target = next((
+            turn for line, turn in history
+            if any(marker in line for marker in ("套餐", "团购", "商家", "餐厅", "饭店", "餐馆"))
+        ), None)
+        if last_target and "package_recommendation" in last_target.capabilities:
+            capabilities = merge_capabilities(list(capabilities), ["package_recommendation"])
+            query += " 套餐"
+    return current.model_copy(update={
+        **{key: getattr(current, key) or inherited(key) or ([] if key != "party_size" else None)
+           for key in ("cuisines", "areas", "scenes", "party_size")},
+        "budget": budget,
+        "capabilities": capabilities,
+        "dietary_requirements": _merge_dietary(current.dietary_requirements, inherited("dietary_requirements") or []),
+        "search_query": query,
+    })
+
+
 # These aliases provide deterministic degradation when the LLM is unavailable.
 # They intentionally cover common high-precision terms instead of every expression.
 _FALLBACK_CUISINE_ALIASES = {
@@ -419,12 +479,76 @@ _FALLBACK_SCENE_ALIASES = {
 _FALLBACK_DIETARY_ALIASES = {
     "素食": "素食",
     "清真": "清真",
-    "不辣": "不辣",
-    "微辣": "微辣",
     "低糖": "低糖",
     "低脂": "低脂",
     "无麸质": "无麸质",
 }
+_TASTE_ALIASES = {
+    "不能吃辣": "不辣", "不吃辣": "不辣", "不要辣": "不辣", "不加辣": "不辣",
+    "免辣": "不辣", "不辣": "不辣", "少辣": "微辣", "微辣": "微辣",
+    "清淡": "清淡", "重辣": "重辣", "特辣": "重辣",
+}
+_TASTE_PATTERN = re.compile("|".join(_TASTE_ALIASES))
+
+
+def _extract_dietary_requirements(message: str) -> list[str]:
+    terms = _extract_dictionary_terms(message, _FALLBACK_DIETARY_ALIASES)
+    if tastes := _TASTE_PATTERN.findall(message):
+        terms.append(_TASTE_ALIASES[tastes[-1]])
+    for clause in re.split(r"[,，。;.；!?！？\n]|(?:也|且|并且)(?=不吃|不能吃|不加|避免)", message):
+        for allergy in re.findall(r"(?<!不再)对\s*([\u4e00-\u9fff、]{1,30}?)(?:严重|轻微)?过敏", clause):
+            terms.extend("过敏禁忌" + item for item in re.split(r"、|以及|和", allergy) if item)
+        avoidance = re.search(r"(?:不吃|不能吃|忌口(?:是|有)?|避免|不加)([^，。；！？\n]{1,40})", clause)
+        if avoidance:
+            ingredients = re.split(r"(?:的)?(?:套餐|菜品)|(?:请|帮我|给我)?推荐|优先|最好|但是|但", avoidance[1])[0]
+            terms.extend("避免" + item.strip() for item in re.split(r"、|和|以及", ingredients)
+                         if item.strip() and item.strip() not in {"辣", "辣的"})
+    return list(dict.fromkeys(terms))
+
+
+def _merge_dietary(current: list[str], inherited: list[str]) -> list[str]:
+    tastes = set(_TASTE_ALIASES.values())
+    if tastes.intersection(current):
+        inherited = [item for item in inherited if item not in tastes]
+    return _merge_terms(current, inherited)
+
+
+def _restricted_ingredients(requirements: list[str]) -> list[str]:
+    return list(dict.fromkeys(
+        item.removeprefix(prefix)
+        for item in requirements
+        for prefix in ("过敏禁忌", "避免")
+        if item.startswith(prefix) and len(item) > len(prefix)
+    ))
+
+
+def _has_dietary_conflict(hit: SearchHit, excluded_terms: list[str]) -> bool:
+    ingredients = json.dumps(hit.metadata.get("ingredients", []), ensure_ascii=False)
+    description = f"{hit.title}\n{hit.content}"
+    return any(term in ingredients or re.search(
+        r"(?<!不含)(?<!不加)(?<!无)(?<!不放)(?<!不使用)" + re.escape(term), description
+    ) for term in excluded_terms)
+
+
+def _filter_package_servings(
+    hits: list[SearchHit], party_size: int, package_source: str,
+) -> tuple[list[SearchHit], set[str]]:
+    compatible = []
+    unverified = set()
+    for hit in hits:
+        if hit.source == package_source:
+            serving_range = party_size_range(hit.title)
+            if serving_range is None:
+                descriptions = re.findall(r"(?:适合|建议|可供)\s*([^，。；.!?\n]{1,18})", hit.content)
+                serving_range = next(
+                    (size for text in descriptions if (size := party_size_range(text))), None
+                )
+            if serving_range is None:
+                unverified.add(hit.id)
+            elif not serving_range[0] <= party_size <= serving_range[1]:
+                continue
+        compatible.append(hit)
+    return compatible, unverified
 
 
 def _ground_rewrite(
@@ -432,6 +556,7 @@ def _ground_rewrite(
     fallback: RecommendQueryRewrite,
     *,
     current_query: str,
+    current: RecommendQueryRewrite,
     conversation_context: str,
 ) -> RecommendQueryRewrite:
     evidence = _validated_intent_evidence(
@@ -439,41 +564,43 @@ def _ground_rewrite(
         current_query=current_query,
         conversation_context=conversation_context,
     )
-    grounded = result.model_copy(
+    current_evidence = [item for item in evidence if item.source == "current_query"]
+    return result.model_copy(
         update={
             "capabilities": merge_capabilities(
                 list(result.capabilities),
                 list(fallback.capabilities),
             ),
             "cuisines": _merge_terms(
-                _evidence_backed_terms("cuisine", result.cuisines, evidence),
+                _evidence_backed_terms("cuisine", result.cuisines, current_evidence if current.cuisines else evidence),
                 fallback.cuisines,
             ),
             "areas": _merge_terms(
-                _evidence_backed_terms("area", result.areas, evidence),
+                _evidence_backed_terms("area", result.areas, current_evidence if current.areas else evidence),
                 fallback.areas,
             ),
             "scenes": _merge_terms(
-                _evidence_backed_terms("scene", result.scenes, evidence),
+                _evidence_backed_terms("scene", result.scenes, current_evidence if current.scenes else evidence),
                 fallback.scenes,
             ),
             "party_size": fallback.party_size,
             "budget": fallback.budget,
             "min_rating": fallback.min_rating,
-            "dietary_requirements": _merge_terms(
-                _evidence_backed_terms(
-                    "dietary_requirement",
-                    result.dietary_requirements,
-                    evidence,
+            "dietary_requirements": _merge_dietary(
+                current.dietary_requirements,
+                _merge_terms(
+                    _evidence_backed_terms(
+                        "dietary_requirement",
+                        result.dietary_requirements,
+                        current_evidence if current.dietary_requirements else evidence,
+                    ),
+                    fallback.dietary_requirements,
                 ),
-                fallback.dietary_requirements,
             ),
             "sort_by": _evidence_backed_sort(result.sort_by, evidence, fallback.sort_by),
             "evidence": evidence,
+            "search_query": fallback.search_query,
         }
-    )
-    return grounded.model_copy(
-        update={"search_query": _augment_search_query(fallback.search_query, grounded)}
     )
 
 
@@ -541,81 +668,6 @@ def _extract_areas(message: str) -> list[str]:
     for pattern in patterns:
         areas.extend(match.group(1).strip() for match in pattern.finditer(message))
     return list(dict.fromkeys(area for area in areas if area))
-
-
-def _extract_budget(message: str) -> BudgetConstraint | None:
-    budget_type: BudgetType = "unspecified"
-    if "人均" in message or "每人" in message:
-        budget_type = "per_person"
-    elif "套餐" in message:
-        budget_type = "package"
-    elif any(keyword in message for keyword in ("总共", "一共", "总预算")):
-        budget_type = "total"
-
-    range_match = re.search(
-        r"(?:人民币|￥|¥)?\s*(\d{1,6})\s*(?:-|~|到|至)\s*"
-        r"(?:人民币|￥|¥)?\s*(\d{1,6})\s*元?",
-        message,
-    )
-    if range_match:
-        lower, upper = sorted((int(range_match.group(1)), int(range_match.group(2))))
-        return BudgetConstraint(
-            min_yuan=lower,
-            max_yuan=upper,
-            budget_type=budget_type,
-        )
-
-    maximum = _extract_max_price_yuan(message)
-    if maximum is not None:
-        return BudgetConstraint(max_yuan=maximum, budget_type=budget_type)
-
-    minimum_match = re.search(
-        r"(?:人民币|￥|¥)?\s*(\d{1,6})\s*元\s*(?:以上|起)", message
-    )
-    if minimum_match:
-        return BudgetConstraint(
-            min_yuan=int(minimum_match.group(1)),
-            budget_type=budget_type,
-        )
-    return None
-
-
-def _extract_max_price_yuan(message: str) -> int | None:
-    patterns = (
-        re.compile(
-            r"(?:\u9884\u7b97|\u4eba\u5747|\u4e0d\u8d85\u8fc7|\u6700\u591a)\s*"
-            r"(?:\u4eba\u6c11\u5e01|\uffe5|\u00a5)?\s*(\d{1,6})\s*\u5143?"
-        ),
-        re.compile(
-            r"(?:\uffe5|\u00a5)?\s*(\d{1,6})\s*\u5143\s*"
-            r"(?:\u4ee5\u5185|\u4ee5\u4e0b|\u5c01\u9876)"
-        ),
-    )
-    for pattern in patterns:
-        match = pattern.search(message)
-        if match:
-            return int(match.group(1))
-    return None
-
-
-def _extract_party_size(message: str) -> int | None:
-    numeric_match = re.search(r"(\d{1,2})\s*(?:个)?人(?:吃|用餐|聚餐|约会|$)", message)
-    if numeric_match:
-        return int(numeric_match.group(1))
-    chinese_numbers = {
-        "一个人": 1,
-        "两个人": 2,
-        "俩人": 2,
-        "三个人": 3,
-        "四个人": 4,
-        "五个人": 5,
-        "六个人": 6,
-        "七个人": 7,
-        "八个人": 8,
-        "九个人": 9,
-        "十个人": 10,
-    }
-    return next((size for phrase, size in chinese_numbers.items() if phrase in message), None)
 
 
 def _extract_min_rating(message: str) -> float | None:
@@ -830,6 +882,8 @@ def _answer_messages(
                 "to retrieved candidates, never claim a platform-wide best seller. "
                 "A positive queried stock does not reserve stock or guarantee checkout. "
                 "Do not create orders, lock stock, or claim unsupported facts. "
+                "Apply current structured dining constraints first. Only state that a package fits "
+                "the group size or dietary requirements when its evidence supports that claim. "
                 "Return only valid JSON with answer and used_reference_ids. Use only exact IDs "
                 "from the supplied evidence blocks and cite every factual recommendation. "
                 "The answer should be concise, practical, and include why each option fits."

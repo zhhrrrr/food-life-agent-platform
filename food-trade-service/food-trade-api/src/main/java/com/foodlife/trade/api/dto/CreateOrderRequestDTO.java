@@ -13,4 +13,6 @@ public class CreateOrderRequestDTO implements Serializable {
     /** Optional stable client key; scoped to the authenticated user. */
     private String requestId;
     private Long expectedUnitPrice;
+    private Long expectedPayAmount;
+    private boolean requirePositivePayAmount;
 }

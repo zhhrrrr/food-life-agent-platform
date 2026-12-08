@@ -96,6 +96,17 @@ public class CouponRepository implements ICouponRepository {
     }
 
     @Override
+    public List<UserCouponEntity> listUnusedCouponsByDiscount(Long userId) {
+        return userCouponMapper.selectList(new LambdaQueryWrapper<UserCouponPO>()
+                        .eq(UserCouponPO::getUserId, userId)
+                        .eq(UserCouponPO::getCouponStatus, CouponStatusConstants.UNUSED)
+                        .gt(UserCouponPO::getDiscountAmount, 0)
+                        .orderByDesc(UserCouponPO::getDiscountAmount)
+                        .orderByAsc(UserCouponPO::getId))
+                .stream().map(this::toUserCouponEntity).collect(Collectors.toList());
+    }
+
+    @Override
     public boolean markCouponUsed(Long userCouponId, Long userId, Long orderId, LocalDateTime useTime) {
         UserCouponPO updatePO = new UserCouponPO();
         updatePO.setCouponStatus(CouponStatusConstants.USED);

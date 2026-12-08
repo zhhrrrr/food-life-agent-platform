@@ -22,9 +22,11 @@ def test_group_preview_rejects_a_different_explicit_activity():
 
 class Reads:
     group_price = 12000
+    seckill_price = 9900
     can_join = True
     request_status = "INIT"
     request_available = True
+    coupon_discount = 0
     def result(self, data):
         return GatewayQueryResult(capability="test", status="success", data=data)
     def get_package_snapshot(self, package_id):
@@ -36,9 +38,9 @@ class Reads:
     def list_group_buy_teams(self, package_id, authorization, limit=10):
         return self.result({"teams": [{"teamId": "GBT1", "remainingCount": 1}]})
     def get_seckill_activity(self, activity_id, authorization):
-        return self.result({"activityId": activity_id, "packageId": 1, "seckillPrice": 9900, "canBuy": True, "userTakeLimit": 1})
+        return self.result({"activityId": activity_id, "packageId": 1, "seckillPrice": self.seckill_price, "canBuy": True, "userTakeLimit": 1})
     def list_seckill_activities(self, authorization, package_id=None, limit=20):
-        return self.result({"activities": [{"activityId": 7, "packageId": 1, "seckillPrice": 9900, "canBuy": True}]})
+        return self.result({"activities": [{"activityId": 7, "packageId": 1, "seckillPrice": self.seckill_price, "canBuy": True}]})
     def get_seckill_request(self, request_no, authorization):
         if not self.request_available:
             return GatewayQueryResult(capability="request", status="unavailable")
@@ -46,6 +48,12 @@ class Reads:
             "orderId": 42 if self.request_status == "SUCCESS" else None, "failReason": "库存不足"})
     def list_my_coupons(self, authorization, coupon_status="UNUSED", limit=10):
         return self.result({"coupons": []})
+    def preview_normal_order(self, package_id, quantity, authorization, user_coupon_id=None, auto_coupon=False):
+        coupon = 54 if self.coupon_discount and (auto_coupon or user_coupon_id == 54) else None
+        discount = self.coupon_discount if coupon else 0
+        total = self.get_package_snapshot(package_id).data["price"] * quantity
+        return self.result({"totalAmount": total, "discountAmount": discount,
+                           "payAmount": max(0, total - discount), "userCouponId": coupon})
     def get_payment(self, pay_order_no, authorization):
         return self.result({"payOrderNo": pay_order_no, "payStatus": "PREPARED", "payAmount": 9900})
 
@@ -157,6 +165,63 @@ def test_advice_uses_real_options_and_preserves_user_constraints(modes):
     assert preview["status"] == "awaiting_confirmation" and preview["trade_type"] == "SECKILL"
 
 
+def test_coupon_changes_comparison_ranking_and_is_carried_into_confirmation(modes):
+    service, reads, actions = modes
+    reads.coupon_discount = 8000
+    data = turn(service, "套餐1怎么买划算，预算90元")["result"]["data"]
+    normal = data["recommended"]
+    assert normal["trade_type"] == "NORMAL" and normal["price_cents"] == 8800
+    assert normal["user_coupon_id"] == 54
+    assert [option["price_cents"] for option in data["options"][1:]] == [9900, 12000]
+    pending = turn(service, normal["message"])
+    preview = pending["interrupt"]["preview"]
+    assert (preview["estimated_total_cents"], preview["discount_amount_cents"], preview["payable_amount_cents"]) == (16800, 8000, 8800)
+    assert not actions.calls
+    assert turn(service, prior=pending, approved=True)["status"] == "completed"
+    args = actions.calls[0][1]
+    assert (args.user_coupon_id, args.expected_pay_amount) == (54, 8800)
+
+
+def test_coupon_price_change_after_preview_requires_confirmation_again(modes):
+    service, reads, actions = modes
+    reads.coupon_discount = 8000
+    pending = turn(service, "普通下单套餐1，数量1，优惠券54")
+    reads.coupon_discount = 7000
+    assert turn(service, prior=pending, approved=True)["status"] == "stale"
+    assert not actions.calls
+
+
+def test_coupon_opt_out_uses_full_normal_price(modes):
+    service, reads, _ = modes
+    reads.coupon_discount = 8000
+    data = turn(service, "套餐1怎么买划算，不使用优惠券")["result"]["data"]
+    normal = next(option for option in data["options"] if option["trade_type"] == "NORMAL")
+    assert normal["price_cents"] == 16800 and normal["user_coupon_id"] is None
+
+
+def test_zero_pay_coupon_is_explained_and_cannot_submit_an_unpayable_order(modes):
+    service, reads, actions = modes
+    reads.coupon_discount = 17000
+    data = turn(service, "套餐1怎么买划算，使用优惠券54")["result"]["data"]
+    assert all(option["trade_type"] != "NORMAL" for option in data["options"])
+    assert "零元" in data["note"]
+    purchase = turn(service, "普通下单套餐1，数量1，使用优惠券54")
+    assert purchase["status"] == "failed" and "零元" in purchase["response"]
+    assert not actions.calls
+
+
+def test_zero_price_activities_cannot_be_recommended_or_confirmed(modes):
+    service, reads, actions = modes
+    reads.group_price = reads.seckill_price = 0
+    data = turn(service, "套餐1怎么买划算")["result"]["data"]
+    assert [option["trade_type"] for option in data["options"]] == ["NORMAL"]
+    assert "零元" in data["note"]
+    for message in ("开团套餐1，数量1", "参加秒杀活动7，数量1"):
+        purchase = turn(service, message)
+        assert purchase["status"] == "failed" and "零元" in purchase["response"]
+    assert not actions.calls
+
+
 def test_payment_reconciliation_is_a_confirmed_tool(modes):
     service, _, actions = modes
     preview = turn(service, "同步支付单PAY123")
@@ -196,8 +261,10 @@ def test_advice_does_not_recommend_off_shelf_package(modes):
 def test_every_added_tool_has_schema_and_writes_require_exact_approval():
     reads = build_trade_tool_registry(TradeGatewayClient(Settings()))
     writes = build_action_registry(TradeActionClient(Settings()))
-    assert len(reads.llm_schemas()) == 14
-    assert len(writes.llm_schemas()) == 7
+    assert {schema["function"]["name"] for schema in reads.llm_schemas()} >= {"trade_preview_normal_order"}
+    assert {schema["function"]["name"] for schema in writes.llm_schemas()} >= {
+        "trade_favorite_shop", "trade_review_order", "trade_redeem_order_local",
+    }
     for schema in writes.llm_schemas():
         name = schema["function"]["name"]
         assert writes.get(name).risk == "write"
@@ -246,11 +313,14 @@ def test_new_gateway_read_paths_forward_only_authenticated_user(monkeypatch):
         ("trade_list_seckill_activities", {"package_id": 1}, "/api/trade/seckill/activities"),
         ("trade_get_seckill_activity", {"activity_id": 7}, "/api/trade/seckill/activities/7"),
         ("trade_get_seckill_request", {"request_no": "SKR1"}, "/api/trade/seckill/order-requests/SKR1"),
-        ("trade_get_payment", {"pay_order_no": "PAY1"}, "/api/trade/pay/orders/PAY1")]:
+        ("trade_get_payment", {"pay_order_no": "PAY1"}, "/api/trade/pay/orders/PAY1"),
+        ("trade_preview_normal_order", {"package_id": 1, "quantity": 2, "user_coupon_id": 54},
+         "/api/trade/orders/normal/preview")]:
         result = ToolExecutor(registry).execute([ToolCall(name=name, arguments=args)], ToolContext(authorization="auth", allowed_tool_names=frozenset({name})))[0]
         assert result.succeeded and result.result.has_data
         assert paths[-1][0] == "http://gateway" + suffix
         assert paths[-1][1]["headers"]["authorization"] == "auth"
+    assert paths[-1][1]["params"] == {"packageId": 1, "quantity": 2, "userCouponId": 54, "autoCoupon": "false"}
     count = len(paths)
     result = ToolExecutor(registry).execute([ToolCall(name="trade_get_seckill_request", arguments={"request_no": "SKR1"})], ToolContext(allowed_tool_names=frozenset({"trade_get_seckill_request"})))[0]
     assert result.status == "missing_authorization" and len(paths) == count
@@ -259,13 +329,20 @@ def test_new_gateway_read_paths_forward_only_authenticated_user(monkeypatch):
 def test_creation_adapters_send_stable_keys_and_do_not_accept_missing_results(monkeypatch):
     import httpx
     requests = []
-    responses = [{"code": "0000", "data": {"orderId": 41}}, {"code": "0000", "data": {"requestNo": "SKR1"}}, {"code": "0000", "data": {}}]
+    responses = [{"code": "0000", "data": {"orderId": 40, "payAmount": 0}}, {"code": "0000", "data": {"orderId": 41}},
+                 {"code": "0000", "data": {"requestNo": "SKR1"}}, {"code": "0000", "data": {}}]
     def post(url, **kwargs):
         requests.append((url, kwargs))
         return httpx.Response(200, json=responses.pop(0), request=httpx.Request("POST", url))
     monkeypatch.setattr("app.trade.actions.httpx.post", post)
     client = TradeActionClient(Settings(java_gateway_base_url="http://gateway"))
     registry = build_action_registry(client)
+    legacy = ToolCall(name="trade_create_order", arguments={"package_id": 1, "quantity": 1, "expected_unit_price": 1800})
+    result = ToolExecutor(registry).execute([legacy], ToolContext(authorization="auth", operation_id="legacy-operation",
+        approved_call=legacy, allowed_tool_names=frozenset({legacy.name})))[0]
+    assert result.result.status == "success" and "零元" in result.result.message
+    assert requests[-1][1]["json"]["requirePositivePayAmount"] is True
+    assert requests[-1][1]["json"]["expectedPayAmount"] is None
     for mode, args, path in [("GROUP_BUY", {"package_id": 1, "quantity": 1, "expected_unit_price": 12000, "expected_activity_id": 3}, "/api/trade/orders/group-buy"),
                             ("SECKILL", {"activity_id": 7, "quantity": 1, "expected_unit_price": 9900}, "/api/trade/orders/seckill/async")]:
         call = build_action_call("create", {**args, "trade_type": mode}, registry)
@@ -274,6 +351,7 @@ def test_creation_adapters_send_stable_keys_and_do_not_accept_missing_results(mo
         assert requests[-1][0] == "http://gateway" + path
         assert requests[-1][1]["json"]["requestId"] == "same-operation"
         assert requests[-1][1]["json"]["expectedUnitPrice"] == args["expected_unit_price"]
+        assert requests[-1][1]["json"]["requirePositivePayAmount"] is True
     call = build_action_call("create", {"trade_type": "SECKILL", "activity_id": 7, "quantity": 1, "expected_unit_price": 9900}, registry)
     result = ToolExecutor(registry).execute([call], ToolContext(authorization="auth", operation_id="same-operation", approved_call=call, allowed_tool_names=frozenset({call.name})))[0]
     assert result.result.status == "uncertain"

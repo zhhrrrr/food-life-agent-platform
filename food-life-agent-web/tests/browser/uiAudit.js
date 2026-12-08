@@ -87,15 +87,25 @@ async (page) => {
     if (path.endsWith('/payments/reconcile')) return json({ scannedPaymentCount: 10, successPaymentCount: 10, successRefundCount: 1, inconsistentPayOrderNos: [] })
     if (path.endsWith('/mq/messages/message-id/republish')) return json({ accepted: true })
     if (path === '/api/agent/runs') {
+      if (body.message === '套餐42怎么买划算') {
+        run = { run_id: 'browserrun1', session_id: body.session_id, execution_status: 'completed', response: '普通购买券后应付50元。',
+          trade: null, purchase_options: [{ trade_type: 'NORMAL', price_cents: 5000,
+            message: '普通下单套餐42，数量1，使用优惠券7', conditions: '已计入优惠券优惠10元。', matches_preferences: true }] }
+        return route.fulfill({ json: { run_id: run.run_id, session_id: run.session_id, request_id: body.request_id, execution_status: 'running' } })
+      }
+      const favorite = body.message === '收藏店铺2'
+      const preview = favorite ? { shop_id: 2, shop_name: '测试店铺2' }
+        : { package_id: 42, quantity: 1, estimated_total_cents: 6000, discount_amount_cents: 1000, payable_amount_cents: 5000 }
       run = { run_id: 'browserrun1', session_id: body.session_id, execution_status: 'waiting_input', response: '请核对套餐与金额，再确认下单。',
-        trade: { thread_id: 'child1', session_id: body.session_id, status: 'awaiting_confirmation', action: 'create', response: '请确认', interrupt: { type: 'confirmation', confirmation_id: confirmationId, preview: { package_id: 42, quantity: 1, estimated_total_cents: 6000 } } },
+        trade: { thread_id: 'child1', session_id: body.session_id, status: 'awaiting_confirmation', action: favorite ? 'favorite_shop' : 'create', response: '请确认', interrupt: { type: 'confirmation', confirmation_id: confirmationId, preview } },
         interrupt: { type: 'trade', task_id: 'trade_transaction', message: '请确认' } }
       return route.fulfill({ json: { run_id: run.run_id, session_id: run.session_id, request_id: body.request_id, execution_status: 'running' } })
     }
     if (path.endsWith('/resume')) {
       if (!disconnectConfirmation) {
-        run = { ...run, execution_status: 'completed', response: '订单已创建，尚未付款。', interrupt: null,
-          trade: { ...run.trade, status: 'completed', interrupt: null, result: { data: { orderId: 101, payAmount: 6000 } } } }
+        const favorite = run.trade.action === 'favorite_shop'
+        run = { ...run, execution_status: 'completed', response: favorite ? '已收藏这家店。' : '订单已创建，尚未付款。', interrupt: null,
+          trade: { ...run.trade, status: 'completed', interrupt: null, result: { data: favorite ? { shopId: 2, favorite: true } : { orderId: 101, payAmount: 5000 } } } }
       }
       return route.fulfill({ json: { run_id: run.run_id, session_id: run.session_id, request_id: body.request_id, execution_status: 'running' } })
     }
@@ -161,6 +171,7 @@ async (page) => {
   await page.getByRole('textbox', { name: '交易助手消息' }).fill('帮我下单套餐42')
   await page.getByRole('button', { name: '发送', exact: true }).click()
   await page.getByRole('button', { name: '确认操作', exact: true }).waitFor()
+  check(await page.getByText('¥50.00', { exact: true }).isVisible(), 'the confirmation preview renders payable amount after discount')
   await contrast('.agent-confirmation dd', 'transaction preview')
   await contrast('.agent-confirmation .el-button--primary', 'confirmation button')
   for (const width of viewports) await layout('agent confirmation', width)
@@ -198,6 +209,21 @@ async (page) => {
   const recovered = calls.filter(call => call.path.endsWith('/resume')).slice(recoverCount)
   check(calls.some(call => call.path === '/api/agent/runs/browserrun1/pause'), 'the checkpoint pause control calls the current run')
   check(recovered.length === 1 && recovered[0].body.recover === true && recovered[0].body.task_id === 'trade_transaction', 'the paused-run control resumes the original task with recover=true')
+
+  await page.getByRole('button', { name: '收藏这家店', exact: true }).click()
+  await page.getByText('本次操作：收藏店铺').waitFor()
+  check(calls.filter(call => call.path === '/api/agent/runs').at(-1).body.message === '收藏店铺2', 'the favorite action grounds the intent in the current shop ID')
+  await page.getByRole('button', { name: '确认操作', exact: true }).click()
+  await page.getByRole('button', { name: '已收藏', exact: true }).waitFor()
+  check(await page.getByRole('button', { name: '查看我的收藏店铺', exact: true }).isVisible(), 'a confirmed favorite updates the shop and assistant entry')
+
+  await page.getByRole('button', { name: '双人火锅套餐 怎么买划算', exact: true }).click()
+  const selectPurchase = page.getByRole('button', { name: '选择普通购买', exact: true })
+  await selectPurchase.waitFor()
+  check(await page.getByText('普通购买：¥50.00。已计入优惠券优惠10元。', { exact: true }).isVisible(), 'standalone comparison shows its quoted option without a child trade')
+  await selectPurchase.click()
+  await page.getByRole('button', { name: '确认操作', exact: true }).waitFor()
+  check(calls.filter(call => call.path === '/api/agent/runs').at(-1).body.message.includes('使用优惠券7'), 'choosing the quoted option preserves its coupon')
 
   await page.getByRole('link', { name: '订单', exact: true }).click()
   await page.locator('.order-filters .el-select').first().click()

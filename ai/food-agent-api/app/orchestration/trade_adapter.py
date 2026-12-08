@@ -80,7 +80,14 @@ class TradeWorkflowAdapter:
             selected = choice["intent"]
             if draft.get("package_id") and selected.get("package_id") and draft["package_id"] != selected["package_id"]:
                 raise HTTPException(409, "购买方案与已选套餐不一致。")
-            for key in ("trade_type", "activity_id", "package_id", "group_mode", "team_id"):
+            if draft.get("quantity") and selected.get("quantity") and draft["quantity"] != selected["quantity"]:
+                raise HTTPException(409, "购买方案与已选数量不一致。")
+            if selected["trade_type"] == "NORMAL" and (
+                    (draft.get("user_coupon_id") is not None and not draft.get("skip_coupon")
+                     and draft["user_coupon_id"] != selected.get("user_coupon_id"))
+                    or (draft.get("skip_coupon") and selected.get("user_coupon_id") is not None)):
+                raise HTTPException(409, "购买方案与已选优惠券不一致。")
+            for key in ("trade_type", "activity_id", "package_id", "group_mode", "team_id", "quantity", "user_coupon_id"):
                 if selected.get(key) is not None:
                     draft[key] = selected[key]
         return TradeIntent.model_validate(draft).model_dump()

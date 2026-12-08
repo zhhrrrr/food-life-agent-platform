@@ -22,6 +22,8 @@ public interface ICouponRepository {
 
     List<UserCouponEntity> listUserCoupons(Long userId, String couponStatus, Integer limit);
 
+    List<UserCouponEntity> listUnusedCouponsByDiscount(Long userId);
+
     boolean markCouponUsed(Long userCouponId, Long userId, Long orderId, LocalDateTime useTime);
 
     boolean releaseUsedCoupon(Long userCouponId, Long userId, Long orderId, String couponStatus);

@@ -53,6 +53,12 @@ class Reads:
             data={"order": {"id": order_id, "orderStatus": "WAIT_PAY", "payAmount": 3600}},
         )
 
+    def preview_normal_order(self, package_id, quantity, authorization, user_coupon_id=None, auto_coupon=False):
+        return GatewayQueryResult(capability="normal_order_preview", status="success", data={
+            "totalAmount": 1800 * quantity, "discountAmount": 200,
+            "payAmount": 1800 * quantity - 200, "userCouponId": user_coupon_id,
+        })
+
     def list_orders(self, authorization):
         return GatewayQueryResult(capability="order_query", status="success", data={"orders": []})
 
@@ -218,7 +224,7 @@ def test_composite_dag_reads_before_controlled_transaction(tmp_path):
 
 def test_purchase_option_selection_precedes_trade_confirmation(tmp_path):
     options = [
-        {"trade_type": "NORMAL", "price_cents": 1800, "message": "普通下单套餐1，数量1", "conditions": "实时价"},
+        {"trade_type": "NORMAL", "price_cents": 1600, "message": "普通下单套餐1，数量1，使用优惠券54", "conditions": "实时价"},
         {"trade_type": "GROUP_BUY", "price_cents": 1500, "message": "开团套餐1，数量1", "conditions": "等待成团"},
     ]
 
@@ -251,8 +257,10 @@ def test_purchase_option_selection_precedes_trade_confirmation(tmp_path):
         assert pending["execution_status"] == "waiting_input"
         assert pending["trade"]["interrupt"]["type"] == "confirmation"
         assert pending["trade"]["interrupt"]["preview"]["trade_type"] == "NORMAL"
+        assert pending["trade"]["interrupt"]["preview"]["payable_amount_cents"] == 1600
         assert confirm(parent, pending)["execution_status"] == "completed"
         assert len(actions.calls) == 1
+        assert actions.calls[0][1].user_coupon_id == 54
     finally:
         parent.close()
         child.close()
@@ -273,6 +281,47 @@ def test_rules_question_does_not_trigger_transaction():
     plan = DynamicPlanner(settings=Settings(llm_router_enabled=False)).plan("秒杀有什么规则")
     assert all(task.capability != "trade.workflow" for task in plan.tasks)
     assert any(task.capability == "support.run" for task in plan.tasks)
+
+
+@pytest.mark.parametrize("llm_enabled", [False, True])
+def test_negated_purchase_preserves_explicit_read_request(llm_enabled):
+    message = "不要帮我下单，只查询套餐1当前库存和价格"
+    plan = DynamicPlanner(Settings(llm_router_enabled=llm_enabled)).plan(message)
+    assert plan.goal == message
+    assert [task.capability for task in plan.tasks] == ["trade.query"]
+    assert "套餐1" in plan.tasks[0].objective and "下单" not in plan.tasks[0].objective
+
+
+def test_comparing_to_join_a_group_is_only_purchase_advice():
+    plan = DynamicPlanner(Settings(llm_router_enabled=False)).plan("套餐42参加拼团还是普通买，哪个划算？不超过两百元")
+    assert [task.capability for task in plan.tasks] == ["trade.advise"]
+    assert plan.tasks[0].trade_intent.package_id == 42
+    assert plan.tasks[0].trade_intent.budget_cents == 20000
+
+
+def test_recommendation_uses_current_user_constraints_when_planner_summarizes(tmp_path, monkeypatch):
+    from app.rag.retriever import RetrievalResult
+    from app.recommend.chain import RecommendChain
+
+    class EmptyRetriever:
+        def retrieve(self, agent, query, **kwargs):
+            assert kwargs["filters"].max_avg_price_cents == 8000
+            return RetrievalResult(agent=agent, query=query)
+
+    config = settings(tmp_path)
+    monkeypatch.setattr("app.agents.recommend_agent.RecommendChain",
+                        lambda: RecommendChain(config, retriever=EmptyRetriever()))
+    tasks = [AgentTask(id="candidates", agent="recommend", capability="recommend.run", objective="推荐双人微辣套餐")]
+    parent = OrchestrationService(config, planner=FixedPlanner(tasks))
+    try:
+        result = parent.turn(user_id="7", authorization="Bearer token", session_id="session",
+                             message="推荐三人套餐，人均八十，不吃辣")
+    finally:
+        parent.close()
+    assert result["execution_status"] == "completed"
+    constraints = result["session_constraints"]
+    assert constraints["party_size"] == 3
+    assert constraints["dietary_requirements"] == ["不辣"]
 
 
 def test_async_run_pauses_at_checkpoint_and_resumes_without_repeating_task(tmp_path):

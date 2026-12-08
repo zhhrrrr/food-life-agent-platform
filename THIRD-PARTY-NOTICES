@@ -1,0 +1,9 @@
+food-domain-patterns/src/main/java/com/foodlife/patterns/framework/
+
+The Java files in this directory adapt xfg-wrench-starter-design-framework
+3.0.0 by Fuzhengwei (bugstack.cn, 小傅哥). Food Life Agent Platform modified
+the package names and adapted the templates for its order flows.
+
+Upstream artifact: cn.bugstack.wrench:xfg-wrench-starter-design-framework:3.0.0
+Source archive: https://repo.maven.apache.org/maven2/cn/bugstack/wrench/xfg-wrench-starter-design-framework/3.0.0/xfg-wrench-starter-design-framework-3.0.0-sources.jar
+License: Apache License, Version 2.0. See food-domain-patterns/LICENSE-APACHE.

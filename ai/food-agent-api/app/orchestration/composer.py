@@ -32,6 +32,8 @@ def compose_execution_result(execution: DagExecutionResult) -> dict[str, object]
         rag_mode = "multi_agent_dynamic_dag"
     else:
         response = "本次任务暂时无法完成，请稍后重试。"
+        if len(execution.plan.tasks) == 1 and execution.plan.tasks[0].capability == "trade.product":
+            response = str(execution.task_results[0].payload.get("response") or response)
         rag_mode = "multi_agent_failed"
 
     if execution.status == "partial":

@@ -29,6 +29,7 @@ CAPABILITY_REGISTRY: dict[str, CapabilitySpec] = {
     "trade.query": CapabilitySpec("trade", trade_agent_node),
     "trade.advise": CapabilitySpec("trade", trade_advise_node),
     "trade.workflow": CapabilitySpec("trade", controlled_trade_node, execution="workflow"),
+    "trade.product": CapabilitySpec("trade", controlled_trade_node, execution="workflow"),
     "general.respond": CapabilitySpec("general", general_agent_node),
 }
 

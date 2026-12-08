@@ -22,6 +22,22 @@ def purchase_advice_summary(data: dict) -> str:
     return response + data["note"]
 
 
+def _normal_quote(data: dict, quantity: int, user_coupon_id: int | None, *, auto_coupon: bool = False) -> dict:
+    total = data.get("totalAmount")
+    discount = data.get("discountAmount")
+    payable = data.get("payAmount")
+    coupon_id = data.get("userCouponId")
+    if (any(type(amount) is not int or amount < 0 for amount in (total, discount, payable))
+            or total % quantity != 0 or payable != max(0, total - discount)
+            or (coupon_id is not None and (type(coupon_id) is not int or coupon_id <= 0))
+            or (discount > 0 and coupon_id is None)
+            or (not auto_coupon and coupon_id != user_coupon_id)):
+        raise PurchaseFactsError("普通订单实时金额无效，请稍后重试。")
+    return {"unit_price_cents": total // quantity, "estimated_total_cents": total,
+            "discount_amount_cents": total - payable, "payable_amount_cents": payable,
+            "user_coupon_id": coupon_id}
+
+
 class PurchaseReader:
     def __init__(self, client, settings):
         self.registry = build_trade_tool_registry(client)
@@ -55,9 +71,10 @@ class PurchaseReader:
 
     def preview(self, intent, authorization: str) -> dict:
         mode = intent.trade_type or "NORMAL"  # Legacy persisted ordinary workflows.
+        user_coupon_id = None if intent.skip_coupon else intent.user_coupon_id
         if mode != "NORMAL" and intent.quantity != 1:
             raise PurchaseFactsError("当前拼团和秒杀每次只能购买1份，请重新明确购买数量。")
-        if mode != "NORMAL" and intent.user_coupon_id is not None:
+        if mode != "NORMAL" and user_coupon_id is not None:
             raise PurchaseFactsError("当前拼团和秒杀接口不支持叠加优惠券，请先明确不使用优惠券。")
         if mode == "SECKILL":
             activity = self.fact("trade_get_seckill_activity", authorization, activity_id=intent.activity_id)
@@ -94,13 +111,21 @@ class PurchaseReader:
             price = package.get("price")
         if type(price) is not int or price < 0:
             raise PurchaseFactsError("实时购买价格无效，请稍后重试。")
+        if price == 0:
+            raise PurchaseFactsError("当前支付流程暂不支持零元订单，请重新选择购买方案。")
         if mode != "SECKILL" and isinstance(package.get("stock"), int) and package["stock"] < intent.quantity:
             raise PurchaseFactsError("当前套餐库存不足。")
+        total = price * intent.quantity
+        amounts = {"unit_price_cents": price, "estimated_total_cents": total,
+                   "discount_amount_cents": 0, "payable_amount_cents": total, "user_coupon_id": None}
+        if mode == "NORMAL" and user_coupon_id is not None:
+            quote = self.fact("trade_preview_normal_order", authorization, package_id=package_id,
+                              quantity=intent.quantity, user_coupon_id=user_coupon_id)
+            amounts = _normal_quote(quote, intent.quantity, user_coupon_id)
+        if mode == "NORMAL" and amounts["payable_amount_cents"] == 0:
+            raise PurchaseFactsError("当前支付流程暂不支持零元订单，请重新选择优惠券或购买方案。")
         return {"trade_type": mode, "package_id": package_id, "package_name": package.get("packageName", ""),
-                "quantity": intent.quantity, "unit_price_cents": price, "estimated_total_cents": price * intent.quantity,
-                "user_coupon_id": intent.user_coupon_id,
-                "amount_note": "优惠前估算，以Java下单结果为准。" if mode == "NORMAL" else "活动价格，以Java最终校验为准。",
-                **extra}
+                "quantity": intent.quantity, **amounts, "amount_note": "以提交时的交易服务校验为准。", **extra}
 
     def query(self, intent, authorization: str) -> GatewayQueryResult:
         if intent.request_no:
@@ -118,22 +143,49 @@ class PurchaseReader:
         return self.read("trade_get_order", authorization, order_id=intent.order_id) if intent.order_id else self.read("trade_list_my_orders", authorization)
 
     def advise(self, intent, authorization: str) -> dict:
+        quantity = intent.quantity or 1
+        user_coupon_id = None if intent.skip_coupon else intent.user_coupon_id
+        auto_coupon = not intent.skip_coupon and user_coupon_id is None
         results = self.read_many([
             ("trade_get_package_snapshot", {"package_id": intent.package_id}),
+            ("trade_preview_normal_order", {"package_id": intent.package_id, "quantity": quantity,
+                "user_coupon_id": user_coupon_id, "auto_coupon": auto_coupon}),
             ("trade_get_group_buy_activity", {"package_id": intent.package_id}),
             ("trade_list_group_buy_teams", {"package_id": intent.package_id}),
-            ("trade_list_seckill_activities", {"package_id": intent.package_id}),
-            ("trade_list_my_coupons", {})], authorization)
+            ("trade_list_seckill_activities", {"package_id": intent.package_id})], authorization)
         options = []
         package = results["trade_get_package_snapshot"]
         package_available = (package.has_data and isinstance(package.data, dict)
                              and package.data.get("packageStatus", 1) == 1)
-        quantity = intent.quantity or 1
-        if package_available and type(package.data.get("price")) is int and package.data.get("stock", 0) >= quantity:
-            options.append({"trade_type": "NORMAL", "price_cents": package.data["price"] * quantity,
-                "message": f"普通下单套餐{intent.package_id}，数量{quantity}", "conditions": "优惠前金额，优惠券资格由Java校验。"})
+        normal_note = ""
+        normal = results["trade_preview_normal_order"]
+        if package_available:
+            if normal.has_data and isinstance(normal.data, dict):
+                try:
+                    quote = _normal_quote(normal.data, quantity, user_coupon_id, auto_coupon=auto_coupon)
+                except PurchaseFactsError:
+                    normal_note = "暂时无法核对普通购买应付金额。"
+                else:
+                    coupon_id = quote["user_coupon_id"]
+                    message = f"普通下单套餐{intent.package_id}，数量{quantity}"
+                    conditions = "当前应付金额，以确认时复核为准。"
+                    if coupon_id is not None:
+                        message += f"，使用优惠券{coupon_id}"
+                        conditions = f"已计入优惠券优惠{quote['discount_amount_cents'] / 100:.2f}元。"
+                    if quote["payable_amount_cents"] == 0:
+                        normal_note = "普通购买应付金额为零，当前支付流程暂不支持零元订单。"
+                    else:
+                        options.append({"trade_type": "NORMAL", "price_cents": quote["payable_amount_cents"],
+                                        "message": message, "conditions": conditions, **quote})
+            elif type(package.data.get("stock")) is int and package.data["stock"] >= quantity:
+                normal_note = ("指定优惠券当前无法用于普通购买，请核对适用范围、使用门槛和有效期。"
+                               if user_coupon_id and normal.error_code == "TOOL_BUSINESS_REJECTED"
+                               else "暂时无法核对普通购买应付金额。")
         group = results["trade_get_group_buy_activity"]
-        if package_available and quantity == 1 and group.has_data and isinstance(group.data, dict) and group.data.get("canBuy") is True and type(group.data.get("groupPrice")) is int:
+        group_available = (package_available and quantity == 1 and group.has_data and isinstance(group.data, dict)
+                           and group.data.get("canBuy") is True and type(group.data.get("groupPrice")) is int)
+        zero_activity_price = group_available and group.data["groupPrice"] == 0
+        if group_available and group.data["groupPrice"] > 0:
             options.append({"trade_type": "GROUP_BUY", "price_cents": group.data["groupPrice"],
                 "message": f"开团套餐{intent.package_id}，数量1", "conditions": "需要等待成团，不能保证今天可核销。"})
             teams = results["trade_list_group_buy_teams"]
@@ -146,12 +198,17 @@ class PurchaseReader:
         activities = seckill.data.get("activities", []) if seckill.has_data and isinstance(seckill.data, dict) else []
         for activity in activities:
             if package_available and quantity == 1 and activity.get("packageId") == intent.package_id and activity.get("canBuy") is True and type(activity.get("seckillPrice")) is int:
+                zero_activity_price = zero_activity_price or activity["seckillPrice"] == 0
+                if activity["seckillPrice"] <= 0:
+                    continue
                 options.append({"trade_type": "SECKILL", "activity_id": activity["activityId"], "price_cents": activity["seckillPrice"],
                     "message": f"参加秒杀活动{activity['activityId']}，数量1", "conditions": "限购及库存以提交结果为准。"})
         for option in options:
             option["matches_preferences"] = ((intent.willing_to_wait is not False or option["trade_type"] != "GROUP_BUY")
                 and (intent.budget_cents is None or option["price_cents"] <= intent.budget_cents))
         options.sort(key=lambda item: (not item["matches_preferences"], item["price_cents"]))
+        coupon_note = "普通购买仅自动选用应付金额大于零的优惠券。" if auto_coupon else ""
+        activity_note = "当前支付流程暂不支持零元活动订单。" if zero_activity_price else ""
         return {"options": options, "recommended": next((item for item in options if item["matches_preferences"]), None),
                 "facts": {name: result.model_dump() for name, result in results.items()}, "previewOnly": True,
-                "note": "比较活动标价及普通优惠前金额；未自动扣除优惠券。没有创建订单，所有购买仍需确认。"}
+                "note": normal_note + coupon_note + activity_note + "拼团和秒杀使用活动价。所有购买均需确认。"}

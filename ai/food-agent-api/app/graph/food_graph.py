@@ -20,6 +20,7 @@ from app.orchestration.executor import (
 )
 from app.orchestration.models import DagExecutionResult, ExecutionPlan, TaskResult
 from app.orchestration.validator import validate_plan, validate_replan
+from app.trade.product_intent import parse_product_slots, split_review_content
 
 
 class FoodAgentState(TypedDict, total=False):
@@ -40,6 +41,7 @@ class FoodAgentState(TypedDict, total=False):
     resolved_entities: dict
     reference_source: str
     context_expansion_reason: str
+    planning_message: str
 
 
 class FoodAgentRuntime(TypedDict):
@@ -69,19 +71,22 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
 
     def plan_node(state, runtime: Runtime[FoodAgentRuntime]):
         message = state["message"]
+        product = parse_product_slots(message)
+        command, review_content = split_review_content(message) if product and product["action"] == "review_order" else (message, "")
+        message = command
         selection = select_conversation(message, _session_history(state))
         while selection.clarification:
             reply = interrupt({"type": "reference", "message": selection.clarification})
-            message = state["message"] + "\n补充：" + reply.get("message", "")
+            message = command + "\n补充：" + reply.get("message", "")
             selection = select_conversation(message, _session_history(state))
-        planning_message = selection.resolve_message(message)
+        planning_message = selection.resolve_message(message) + review_content
         plan = planner.plan(planning_message, history=selection.history).model_copy(update={"run_id": state["run_id"]})
         tasks = []
         for task in plan.tasks:
             objective = task.objective
             intent = task.trade_intent
             applicable = {k: v for k, v in selection.resolved.items()
-                          if task.agent == "trade" or (k in {"shop", "package"} and task.agent == "recommend")
+                          if (task.agent == "trade" and task.capability != "trade.product") or (k in {"shop", "package"} and task.agent == "recommend")
                           or (k == "order" and task.agent == "support")}
             for kind, identifier in applicable.items():
                 # Planner output is not allowed to replace a resolved user object.
@@ -104,7 +109,7 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
                 "memory_context": {}, "waiting": {}, "phase": "more",
                 "session_history": [t.model_dump() for t in selection.history],
                 "resolved_entities": selection.resolved, "reference_source": selection.source_turn_id,
-                "context_expansion_reason": selection.expansion_reason}
+                "context_expansion_reason": selection.expansion_reason, "planning_message": planning_message}
 
     def memory_node(state, runtime: Runtime[FoodAgentRuntime]):
         plan = ExecutionPlan.model_validate(state["plan"])
@@ -136,7 +141,8 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
             for task in prepared:
                 ctx["emit"]("task_started", {"task_id": task.id, "agent": task.agent})
             wave = executor.execute_wave(prepared, results, authorization=ctx["authorization"],
-                    session_history=_session_history(state), memory_context_by_agent=state.get("memory_context", {}))
+                    session_history=_session_history(state), memory_context_by_agent=state.get("memory_context", {}),
+                    user_message=state.get("planning_message", state["message"]))
             results.update(wave)
             for result in wave.values():
                 ctx["emit"]("task_finished", {"task_id": result.task_id, "status": result.status})

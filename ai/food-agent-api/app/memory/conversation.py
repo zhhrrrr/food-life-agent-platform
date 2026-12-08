@@ -103,8 +103,10 @@ def select_conversation(
     policy_question = not REFERENCE.search(message) and not RECALL.search(message) and re.search(
         r"规则|怎么办|如何|怎么|可以.*吗|能否|能不能", message
     )
+    discovery_request = re.search(r"推荐|找(?:一家|一个|一款|几家)|挑(?:一个|一款)", message)
     referring = bool(
-        REFERENCE.search(message) or (follow_up and target and not policy_question)
+        REFERENCE.search(message)
+        or (follow_up and target and not policy_question and not discovery_request)
     ) and not RESET.search(message)
     if (
         len(

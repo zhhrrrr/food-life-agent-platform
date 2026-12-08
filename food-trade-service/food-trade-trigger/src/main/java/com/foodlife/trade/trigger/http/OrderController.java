@@ -14,6 +14,7 @@ import com.foodlife.trade.api.dto.CreateOrderResponseDTO;
 import com.foodlife.trade.api.dto.CreateSeckillOrderRequestDTO;
 import com.foodlife.trade.api.dto.CreateSeckillOrderRequestResponseDTO;
 import com.foodlife.trade.api.dto.CreateSeckillOrderResponseDTO;
+import com.foodlife.trade.api.dto.NormalOrderPreviewResponseDTO;
 import com.foodlife.trade.api.dto.OrderDetailResponseDTO;
 import com.foodlife.trade.api.dto.OrderItemResponseDTO;
 import com.foodlife.trade.api.dto.OrderListResponseDTO;
@@ -50,6 +51,7 @@ import com.foodlife.trade.domain.order.model.OrderListResult;
 import com.foodlife.trade.domain.order.model.OrderPaySettlementEntity;
 import com.foodlife.trade.domain.order.model.OrderPaySuccessEntity;
 import com.foodlife.trade.domain.order.model.OperationOrderQuery;
+import com.foodlife.trade.domain.order.model.OrderPricingResult;
 import com.foodlife.trade.domain.order.model.OrderRefundBehaviorEntity;
 import com.foodlife.trade.domain.order.model.OrderRefundCommandEntity;
 import com.foodlife.trade.domain.order.model.OrderSummaryEntity;
@@ -94,6 +96,27 @@ public class OrderController {
         this.orderDomainService = orderDomainService;
         this.refundConfirmApplicationService = refundConfirmApplicationService;
         this.operationAuditApplicationService = operationAuditApplicationService;
+    }
+
+    @GetMapping("/orders/normal/preview")
+    public Response<NormalOrderPreviewResponseDTO> previewNormalOrder(@RequestParam Long packageId,
+                                                                     @RequestParam Integer quantity,
+                                                                     @RequestParam(required = false) Long userCouponId,
+                                                                     @RequestParam(defaultValue = "false") boolean autoCoupon) {
+        CreateOrderCommand command = new CreateOrderCommand();
+        command.setUserId(UserHolder.getUserId());
+        command.setPackageId(packageId);
+        command.setQuantity(quantity);
+        command.setUserCouponId(userCouponId);
+        try {
+            OrderPricingResult result = orderDomainService.previewNormalOrder(command, autoCoupon);
+            return Response.success(new NormalOrderPreviewResponseDTO(result.getTotalAmount(), result.getDiscountAmount(),
+                    result.getPayAmount(), result.getUserCouponId()));
+        } catch (IllegalArgumentException e) {
+            return Response.fail("400", e.getMessage());
+        } catch (IllegalStateException e) {
+            return Response.fail("503", serviceBusyMessage(e));
+        }
     }
 
     @PostMapping("/orders/normal")
@@ -399,6 +422,8 @@ public class OrderController {
         command.setUserCouponId(request == null ? null : request.getUserCouponId());
         command.setRequestId(request == null ? null : request.getRequestId());
         command.setExpectedUnitPrice(request == null ? null : request.getExpectedUnitPrice());
+        command.setExpectedPayAmount(request == null ? null : request.getExpectedPayAmount());
+        command.setRequirePositivePayAmount(request != null && request.isRequirePositivePayAmount());
         return command;
     }
 
@@ -411,6 +436,7 @@ public class OrderController {
         command.setRequestId(request == null ? null : request.getRequestId());
         command.setExpectedUnitPrice(request == null ? null : request.getExpectedUnitPrice());
         command.setExpectedActivityId(request == null ? null : request.getExpectedActivityId());
+        command.setRequirePositivePayAmount(request != null && request.isRequirePositivePayAmount());
         return command;
     }
 
@@ -420,6 +446,7 @@ public class OrderController {
         command.setActivityId(request == null ? null : request.getActivityId());
         command.setRequestId(request == null ? null : request.getRequestId());
         command.setExpectedUnitPrice(request == null ? null : request.getExpectedUnitPrice());
+        command.setRequirePositivePayAmount(request != null && request.isRequirePositivePayAmount());
         command.setQuantity(request == null ? null : request.getQuantity());
         return command;
     }

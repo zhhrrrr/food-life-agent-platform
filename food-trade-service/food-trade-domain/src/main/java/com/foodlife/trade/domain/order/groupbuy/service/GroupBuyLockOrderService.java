@@ -44,6 +44,9 @@ public class GroupBuyLockOrderService {
             GroupBuyLockContext context = new GroupBuyLockContext();
             context.setCommand(command);
             groupBuyLockRuleFilter.apply(context, context);
+            if (command.isRequirePositivePayAmount() && context.getActivity().getGroupPrice() <= 0) {
+                throw new IllegalArgumentException("current payment flow requires a positive order amount");
+            }
 
             if (command.getExpectedUnitPrice() != null && !command.getExpectedUnitPrice().equals(context.getActivity().getGroupPrice())
                 || command.getExpectedActivityId() != null && !command.getExpectedActivityId().equals(context.getActivity().getId())) {

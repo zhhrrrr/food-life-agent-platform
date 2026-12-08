@@ -99,6 +99,16 @@ public class ShopReviewController {
         }
     }
 
+    @GetMapping("/reviews/my/order/{orderId}")
+    public Response<ShopReviewResponseDTO> findMyOrderReview(@PathVariable Long orderId) {
+        try {
+            ShopReviewEntity review = shopReviewDomainService.findMyOrderReview(orderId, UserHolder.getUserId());
+            return review == null ? Response.fail("404", "review not found") : Response.success(toResponse(review));
+        } catch (IllegalArgumentException e) {
+            return Response.fail("400", e.getMessage());
+        }
+    }
+
     @DeleteMapping("/reviews/{reviewId}")
     public Response<DeleteShopReviewResponseDTO> deleteMyReview(@PathVariable Long reviewId) {
         try {

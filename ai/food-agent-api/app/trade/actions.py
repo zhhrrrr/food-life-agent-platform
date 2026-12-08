@@ -9,6 +9,17 @@ from app.tools.models import ToolCall, ToolContext, ToolSpec
 from app.tools.registry import ToolRegistry
 from app.tools.budget import bounded_http_timeout
 
+REFUND_RECOVERABLE_REJECTIONS = frozenset({
+    "refund order processing; retry later",
+    "refund request created concurrently; retry",
+})
+REFUND_IN_PROGRESS_MESSAGE = "退款仍在处理中，请恢复原工作流核对退款结果。"
+
+
+def is_legacy_refund_rejection(status: str | None, message: str | None) -> bool:
+    return status == "failed" and message in REFUND_RECOVERABLE_REJECTIONS
+
+
 class ActionResult(BaseModel):
     status: str
     data: dict = Field(default_factory=dict)
@@ -26,10 +37,21 @@ class CreateArgs(BaseModel):
     quantity: int = Field(ge=1, le=99)
     user_coupon_id: int | None = Field(default=None, gt=0)
     expected_unit_price: int | None = Field(default=None, ge=0)
+    expected_pay_amount: int | None = Field(default=None, ge=0)
 
 
 class RefundArgs(OrderArgs):
     refund_reason: str = Field(min_length=1, max_length=255)
+
+
+class FavoriteShopArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    shop_id: int = Field(gt=0)
+
+
+class ReviewOrderArgs(OrderArgs):
+    review_score: int = Field(ge=1, le=5)
+    review_content: str = Field(min_length=1, max_length=500)
 
 
 class GroupBuyArgs(BaseModel):
@@ -62,6 +84,8 @@ class TradeActionClient:
             "packageId": args.package_id, "quantity": args.quantity,
             "userCouponId": args.user_coupon_id, "requestId": context.operation_id,
             "expectedUnitPrice": args.expected_unit_price,
+            "expectedPayAmount": args.expected_pay_amount,
+            "requirePositivePayAmount": True,
         }, context)
         return self._creation_result(result, "orderId")
 
@@ -73,12 +97,12 @@ class TradeActionClient:
     def group_buy(self, args: GroupBuyArgs, context: ToolContext) -> ActionResult:
         result = self._post("/api/trade/orders/group-buy", {"packageId": args.package_id, "quantity": args.quantity,
             "teamId": args.team_id, "requestId": context.operation_id, "expectedUnitPrice": args.expected_unit_price,
-            "expectedActivityId": args.expected_activity_id}, context)
+            "expectedActivityId": args.expected_activity_id, "requirePositivePayAmount": True}, context)
         return self._creation_result(result, "orderId")
 
     def seckill(self, args: SeckillArgs, context: ToolContext) -> ActionResult:
         result = self._post("/api/trade/orders/seckill/async", {"activityId": args.activity_id, "quantity": args.quantity,
-            "requestId": context.operation_id, "expectedUnitPrice": args.expected_unit_price}, context)
+            "requestId": context.operation_id, "expectedUnitPrice": args.expected_unit_price, "requirePositivePayAmount": True}, context)
         return self._creation_result(result, "requestNo")
 
     @staticmethod
@@ -88,6 +112,8 @@ class TradeActionClient:
         valid = (type(value) is int and value > 0) if key == "orderId" else isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value)
         if result.status == "success" and not valid:
             return ActionResult(status="uncertain", message="交易服务返回缺少有效结果标识，请恢复同一工作流核对。")
+        if result.status == "success" and result.data.get("payAmount") == 0:
+            return result.model_copy(update={"message": "已核对历史订单。应付金额为零，当前支付流程暂不支持零元结算。"})
         return result
 
     def sync_payment(self, args: PaymentArgs, context: ToolContext) -> ActionResult:
@@ -100,9 +126,10 @@ class TradeActionClient:
         return self._post(f"/api/trade/orders/{args.order_id}/refund/apply", {
             "source": "FOOD_LIFE_AGENT", "channel": "ALIPAY_SANDBOX",
             "refundReason": args.refund_reason,
-        }, context)
+        }, context, recoverable_rejections=REFUND_RECOVERABLE_REJECTIONS)
 
-    def _post(self, path: str, body: dict | None, context: ToolContext) -> ActionResult:
+    def _post(self, path: str, body: dict | None, context: ToolContext, *,
+              recoverable_rejections: frozenset[str] = frozenset()) -> ActionResult:
         if not context.authorization.strip():
             return ActionResult(status="unauthorized", message="请先登录。")
         try:
@@ -120,9 +147,13 @@ class TradeActionClient:
             payload = response.json()
             if not isinstance(payload, dict):
                 raise ValueError("invalid envelope")
-            if str(payload.get("code")) != "0000":
-                status = "uncertain" if str(payload.get("code")) in {"500", "503"} else "failed"
-                return ActionResult(status=status, message=str(payload.get("message") or "业务操作失败。")[:500])
+            code = str(payload.get("code"))
+            if code != "0000":
+                message = str(payload.get("message") or "业务操作失败。")
+                if code == "400" and message in recoverable_rejections:
+                    # Java's refund controller uses code 400 for these journal contention responses.
+                    return ActionResult(status="uncertain", message=REFUND_IN_PROGRESS_MESSAGE)
+                return ActionResult(status="uncertain" if code in {"500", "503"} else "failed", message=message[:500])
             data = payload.get("data")
             if not isinstance(data, dict):
                 raise ValueError("invalid trade result")
@@ -131,9 +162,20 @@ class TradeActionClient:
             # Do not retry writes here: a response loss does not prove rollback.
             return ActionResult(status="uncertain", message="交易结果暂未确认，请使用同一工作流恢复。")
 
+    def favorite_shop(self, args: FavoriteShopArgs, context: ToolContext) -> ActionResult:
+        return self._post(f"/api/favorites/shops/{args.shop_id}", None, context)
+
+    def review_order(self, args: ReviewOrderArgs, context: ToolContext) -> ActionResult:
+        return self._post("/api/reviews", {"orderId": args.order_id, "score": args.review_score,
+            "content": args.review_content}, context)
+
+    def redeem_order(self, args: OrderArgs, context: ToolContext) -> ActionResult:
+        return self._post(f"/api/trade/orders/{args.order_id}/use/local", None, context)
+
 
 ACTION_TOOLS = {"create": "trade_create_order", "group_buy": "trade_create_group_buy", "seckill": "trade_submit_seckill",
-                "pay": "trade_prepare_alipay", "cancel": "trade_cancel_order", "refund": "trade_apply_refund", "sync_payment": "trade_sync_payment"}
+                "pay": "trade_prepare_alipay", "cancel": "trade_cancel_order", "refund": "trade_apply_refund", "sync_payment": "trade_sync_payment",
+                "favorite_shop": "trade_favorite_shop", "review_order": "trade_review_order", "redeem_order": "trade_redeem_order_local"}
 
 
 def build_action_registry(client: TradeActionClient) -> ToolRegistry:
@@ -151,6 +193,12 @@ def build_action_registry(client: TradeActionClient) -> ToolRegistry:
             ("pay", "Prepare an Alipay SANDBOX checkout, without asserting payment success.", OrderArgs, client.pay),
             ("cancel", "Cancel the confirmed unpaid order.", OrderArgs, client.cancel),
             ("refund", "Apply for refund for the confirmed order and reason; does not approve a refund.", RefundArgs, client.refund),
+            ("favorite_shop", "Favorite the confirmed shop for the signed-in user.", FavoriteShopArgs,
+             lambda args, ctx: client.favorite_shop(args, ctx)),
+            ("review_order", "Publish the confirmed rating and text for the signed-in user's used order.", ReviewOrderArgs,
+             lambda args, ctx: client.review_order(args, ctx)),
+            ("redeem_order", "Redeem the confirmed paid order using the local checkout flow.", OrderArgs,
+             lambda args, ctx: client.redeem_order(args, ctx)),
         ]
     ])
 

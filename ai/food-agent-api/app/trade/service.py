@@ -11,6 +11,7 @@ from app.core.config import Settings, get_settings
 from app.core.langsmith import finish_trace, observation_scope
 from app.core.persistence import RuntimeDatabase
 from app.tools.budget import tool_budgeted
+from app.trade.actions import REFUND_IN_PROGRESS_MESSAGE, is_legacy_refund_rejection
 from app.trade.storage import TradeStorage
 from app.trade.workflow import build_trade_graph
 
@@ -41,11 +42,18 @@ class TradeWorkflowService:
         status = ({"parameters": "awaiting_parameters", "confirmation": "awaiting_confirmation",
                    "seckill_wait": "awaiting_result"}.get(pending["type"], "running")
                   if pending else state.get("status", "running"))
+        action = state.get("intent", {}).get("action", "unknown")
+        result = state.get("result", {})
+        response = pending["message"] if pending else state.get("response", "")
+        if (status == "failed" and state.get("approved") is True and action == "refund"
+                and is_legacy_refund_rejection(result.get("status"), result.get("message"))):
+            status = "uncertain"
+            response = REFUND_IN_PROGRESS_MESSAGE
+            result = {**result, "status": status, "message": response}
         return {"thread_id": thread_id, "session_id": state["session_id"], "status": status,
-                "action": state.get("intent", {}).get("action", "unknown"),
+                "action": action,
                 "trade_type": state.get("intent", {}).get("trade_type"),
-                "response": pending["message"] if pending else state.get("response", ""),
-                "interrupt": pending, "result": state.get("result", {})}
+                "response": response, "interrupt": pending, "result": result}
 
     def view(self, user_id: str, thread_id: str) -> dict:
         return self._snapshot_view(self.graph.get_state(self.config(user_id, thread_id)), thread_id)

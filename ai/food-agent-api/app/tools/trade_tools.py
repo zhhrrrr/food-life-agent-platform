@@ -13,12 +13,22 @@ class TradeToolArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class ShopIdArgs(TradeToolArgs):
+    shop_id: int = Field(gt=0)
+
+
 class PackageIdArgs(TradeToolArgs):
     package_id: int = Field(gt=0)
 
 
 class PackageIdsArgs(TradeToolArgs):
     package_ids: list[Annotated[int, Field(gt=0)]] = Field(min_length=1, max_length=50)
+
+
+class NormalOrderPreviewArgs(PackageIdArgs):
+    quantity: int = Field(ge=1, le=99)
+    user_coupon_id: int | None = Field(default=None, gt=0)
+    auto_coupon: bool = False
 
 
 class CouponTemplatesArgs(TradeToolArgs):
@@ -67,6 +77,15 @@ class PaymentNoArgs(TradeToolArgs):
 def build_trade_tool_registry(client: TradeGatewayClient) -> ToolRegistry:
     return ToolRegistry(
         [
+            ToolSpec(name="trade_list_favorite_shops", description="List the signed-in user's favorite shops.",
+                args_schema=TradeToolArgs, capabilities=frozenset({"favorite_shops"}), requires_authorization=True,
+                handler=lambda args, ctx: client.list_favorite_shops(ctx.authorization)),
+            ToolSpec(name="trade_get_shop_homepage", description="Verify the selected shop and obtain its name.",
+                args_schema=ShopIdArgs, capabilities=frozenset({"shop_homepage"}), requires_authorization=True,
+                handler=lambda args, ctx: client.get_shop_homepage(args.shop_id, ctx.authorization)),
+            ToolSpec(name="trade_get_my_order_review", description="Look up the signed-in user's published review for an order.",
+                args_schema=OrderIdArgs, capabilities=frozenset({"order_review"}), requires_authorization=True,
+                handler=lambda args, ctx: client.get_my_order_review(args.order_id, ctx.authorization)),
             ToolSpec(name="trade_get_group_buy_activity", description="Read actual group price, activity stock, dates and target count for a package.",
                 args_schema=PackageIdArgs, capabilities=frozenset({"group_buy_query", "purchase_options"}), requires_authorization=True,
                 handler=lambda args, ctx: client.get_group_buy_activity(args.package_id, ctx.authorization)),
@@ -100,6 +119,10 @@ def build_trade_tool_registry(client: TradeGatewayClient) -> ToolRegistry:
                     cast(PackageIdsArgs, args).package_ids
                 ),
             ),
+            ToolSpec(name="trade_preview_normal_order", description="Read the signed-in user's ordinary order quote and applicable coupon, without using it.",
+                args_schema=NormalOrderPreviewArgs, capabilities=frozenset({"normal_order_preview"}), requires_authorization=True,
+                handler=lambda args, ctx: client.preview_normal_order(args.package_id, args.quantity, ctx.authorization,
+                    user_coupon_id=args.user_coupon_id, auto_coupon=args.auto_coupon)),
             ToolSpec(
                 name="trade_list_coupon_templates",
                 description="List coupon templates currently available to the signed-in user.",

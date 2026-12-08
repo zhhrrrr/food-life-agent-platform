@@ -12,7 +12,7 @@ export function loadSource(filename, bindings, exports) {
   const javascript = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText
   const scope = effectScope()
   const hooks = { mounted: [], unmount: [] }
-  const supplied = { ref, reactive, computed, watch, defineProps: () => ({}),
+  const supplied = { ref, reactive, computed, watch, defineProps: () => ({}), defineEmits: () => () => {},
     onMounted: fn => hooks.mounted.push(fn), onBeforeUnmount: fn => hooks.unmount.push(fn), onUnmounted: fn => hooks.unmount.push(fn), ...bindings }
   const result = scope.run(() => new Function(...Object.keys(supplied), `${javascript}\nreturn {${exports.join(',')}}`)(...Object.values(supplied)))
   return { ...result, hooks, dispose() { hooks.unmount.forEach(fn => fn()); scope.stop() } }

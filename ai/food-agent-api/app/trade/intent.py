@@ -10,9 +10,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import Settings
 from app.llm.structured_output import invoke_structured_output_with_fallback
+from app.recommend.constraints import BUDGET_CLEARED, extract_budget
+from app.trade.product_intent import PRODUCT_ACTIONS, PRODUCT_FIELDS, parse_product_slots
 
 logger = logging.getLogger("food_agent.trade.intent")
-TradeAction = Literal["query", "advise", "create", "pay", "cancel", "refund", "sync_payment", "unknown"]
+TradeAction = Literal["query", "advise", "create", "pay", "cancel", "refund", "sync_payment",
+                      "favorite_shop", "list_favorites", "review_order", "redeem_order", "unknown"]
 
 
 class TradeIntent(BaseModel):
@@ -20,8 +23,12 @@ class TradeIntent(BaseModel):
     action: TradeAction = "unknown"
     package_id: int | None = Field(default=None, gt=0)
     order_id: int | None = Field(default=None, gt=0)
+    shop_id: int | None = Field(default=None, gt=0)
+    review_score: int | None = Field(default=None, ge=1, le=5)
+    review_content: str | None = Field(default=None, min_length=1, max_length=500)
     quantity: int | None = Field(default=None, ge=1, le=99)
     user_coupon_id: int | None = Field(default=None, gt=0)
+    skip_coupon: bool = False
     refund_reason: str | None = Field(default=None, min_length=1, max_length=255)
     trade_type: Literal["NORMAL", "GROUP_BUY", "SECKILL"] | None = None
     group_mode: Literal["open", "join"] | None = None
@@ -41,6 +48,15 @@ ACTION_WORDS = {
     "pay": ("支付订单", "付款", "去支付", "立即支付", "支付这", "支付宝支付"),
     "create": ("下单", "创建订单", "购买套餐", "买套餐", "帮我买", "订购", "参加拼团", "参加团购", "秒杀买", "秒杀购买"),
 }
+
+_PURCHASE_COMPARISON = re.compile(
+    r"怎么买|怎么购买|购买建议|哪种购买|普通还是|拼团还是|秒杀还是|哪个划算|哪种划算|怎么选|"
+    r"(?:比较|对比)[^。；;！？?\n]*(?:普通|拼团|秒杀|购买方式|买法)"
+)
+_PURCHASE_COMMAND = re.compile(
+    r"(?:(?:^|[。；;！？?!，,\n])\s*(?:请|帮我|给我|我要|直接|立即)+|(?:然后|随后|接着|合适就|再)(?:请|帮我|给我|直接|立即)*)"
+    r"\s*(?:下单|创建订单|买|购买|开团|参团|参加(?:拼团|秒杀)|秒杀购买)"
+)
 
 
 def mentioned_actions(message: str) -> set[str]:
@@ -98,13 +114,17 @@ def explicit_quantities(text: str) -> set[int]:
 
 
 def parse_intent(message: str, previous: dict, settings: Settings, chat_model=None) -> TradeIntent:
+    product = parse_product_slots(message, previous)
+    if product is not None:
+        return TradeIntent.model_validate(product)
     reason = re.search(r"(?:退款原因|原因)[\s:：]+(.+)", message)
     # Reason text is a value, even if it mentions payment or cancellation.
     action_message = message[:reason.start()] if reason else message
     action = mutation_action(action_message)
     if reason and not action and previous.get("action") == "refund":
         action = "refund"
-    if not action and any(word in message for word in ("怎么买", "购买建议", "哪种购买", "普通还是", "拼团还是", "秒杀还是", "哪个划算", "怎么选")):
+    comparison = _PURCHASE_COMPARISON.search(action_message)
+    if comparison and (not action or (action == "create" and not _PURCHASE_COMMAND.search(action_message))):
         action = "advise"
     if not action and any(word in message for word in ("查询订单", "订单状态", "订单详情", "我的订单")):
         action = "query"
@@ -159,7 +179,12 @@ def parse_intent(message: str, previous: dict, settings: Settings, chat_model=No
     elif any(word in message for word in ("可以等", "愿意等", "不着急")):
         values["willing_to_wait"] = True
     budget = re.search(r"(?:预算|不超过|最多花)[\s:：]*(\d+(?:\.\d{1,2})?)\s*元?", message)
-    if budget:
+    chinese_budget = extract_budget(message) if values.get("action") == "advise" else None
+    if values.get("action") == "advise" and BUDGET_CLEARED.search(message):
+        values["budget_cents"] = None
+    elif chinese_budget and chinese_budget.max_yuan is not None and chinese_budget.budget_type != "per_person":
+        values["budget_cents"] = chinese_budget.max_yuan * 100
+    elif budget:
         from decimal import Decimal
         values["budget_cents"] = int(Decimal(budget.group(1)) * 100)
     if reason:
@@ -176,8 +201,10 @@ def parse_intent(message: str, previous: dict, settings: Settings, chat_model=No
             values[target] = int(message)
         elif values.get("action") == "create" and not values.get("quantity"):
             values["quantity"] = int(message) if 1 <= int(message) <= 99 else None
-    if "不用券" in message or "不使用优惠券" in message:
-        values["user_coupon_id"] = None
+    if any(phrase in message for phrase in ("不用券", "不用优惠券", "不使用优惠券")):
+        values.update(user_coupon_id=None, skip_coupon=True)
+    elif re.search(patterns["user_coupon_id"], message, re.IGNORECASE):
+        values["skip_coupon"] = False
     fallback = TradeIntent.model_validate(values)
     extracted = invoke_structured_output_with_fallback(
         settings=settings,
@@ -205,6 +232,8 @@ def parse_intent(message: str, previous: dict, settings: Settings, chat_model=No
     merged = extracted.model_dump()
     merged.update({key: value for key, value in values.items() if value is not None or key == "user_coupon_id"})
     merged["quantity"] = values.get("quantity")
+    if "budget_cents" in values:
+        merged["budget_cents"] = values["budget_cents"]
     for key in ("trade_type", "team_id"):
         if key in values and values[key] is None:
             merged[key] = None
@@ -214,12 +243,14 @@ def parse_intent(message: str, previous: dict, settings: Settings, chat_model=No
     elif merged.get("action") == "create" and merged.get("trade_type") == "GROUP_BUY":
         # Opening a team is a business choice; an LLM default cannot make it.
         merged["group_mode"] = values.get("group_mode")
-    if len(mentioned_actions(action_message)) > 1:
+    if len(mentioned_actions(action_message)) > 1 or merged.get("action") in PRODUCT_ACTIONS:
         merged["action"] = "unknown"
     return TradeIntent.model_validate(merged)
 
 
 def missing_fields(intent: TradeIntent) -> list[str]:
+    if intent.action in PRODUCT_FIELDS:
+        return [field for field in PRODUCT_FIELDS[intent.action] if getattr(intent, field) is None]
     required = {
         "create": ("package_id", "quantity"),
         "pay": ("order_id",),

@@ -42,6 +42,18 @@ class TradeGatewayClient:
     operation, so the agent cannot create, cancel, pay, or refund an order.
     """
 
+    def list_favorite_shops(self, authorization: str) -> GatewayQueryResult:
+        return self._get(capability="favorite_shops", path="/api/favorites/shops", authorization=authorization,
+                         params={"pageSize": 20}, reference_id="my-favorite-shops", reference_title="我的收藏店铺")
+
+    def get_shop_homepage(self, shop_id: int, authorization: str) -> GatewayQueryResult:
+        return self._get(capability="shop_homepage", path=f"/api/shop-homepage/{shop_id}", authorization=authorization,
+                         reference_id=f"shop-{shop_id}", reference_title="门店主页")
+
+    def get_my_order_review(self, order_id: int, authorization: str) -> GatewayQueryResult:
+        return self._get(capability="order_review", path=f"/api/reviews/my/order/{order_id}", authorization=authorization,
+                         reference_id=f"order-review-{order_id}", reference_title="我的订单评价")
+
     def __init__(
         self,
         settings: Settings | None = None,
@@ -57,6 +69,15 @@ class TradeGatewayClient:
             reference_id=f"package:{package_id}:trade-snapshot",
             reference_title=f"套餐 {package_id} 实时交易快照",
         )
+
+    def preview_normal_order(self, package_id: int, quantity: int, authorization: str,
+                             user_coupon_id: int | None = None, auto_coupon: bool = False) -> GatewayQueryResult:
+        params = {"packageId": package_id, "quantity": quantity, "autoCoupon": str(auto_coupon).lower()}
+        if user_coupon_id is not None:
+            params["userCouponId"] = user_coupon_id
+        return self._authorized_get(capability="normal_order_preview", path="/api/trade/orders/normal/preview",
+            authorization=authorization, params=params, reference_id=f"normal-order-preview:package:{package_id}",
+            reference_title="普通订单实时原价、优惠和应付金额")
 
     def list_coupon_templates(
         self,

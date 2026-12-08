@@ -18,9 +18,29 @@ function dock(overrides = {}) {
     streamAgentRun: async () => {}, startAgentRun: async () => ({ run_id: 'run1', request_id: 'r' }),
     resumeAgentRun: async () => ({ run_id: 'run1', request_id: 'r' }),
     ...overrides,
-  }, ['send', 'submit', 'pause', 'checkPayment', 'runId', 'agentRun', 'trade', 'retryBody', 'paymentStatus', 'busy', 'pausing'])
+  }, ['send', 'submit', 'pause', 'checkPayment', 'applyResult', 'hints', 'runId', 'agentRun', 'trade', 'retryBody', 'paymentStatus', 'busy', 'pausing'])
   return { ...context, auth, cache }
 }
+
+test('shop assistant sends a concrete shop ID and only updates the matching shop after success', async () => {
+  const homepage = reactive({ shop: { id: 7, name: '小馆' }, packages: [], favorite: false })
+  const events = []
+  const sent = []
+  const fixture = dock({ defineProps: () => ({ homepage }), defineEmits: () => (...args) => events.push(args),
+    startAgentRun: async body => { sent.push(body.message); return { run_id: 'run1', request_id: 'r' } },
+  })
+  try {
+    const hint = fixture.hints.value.find(item => item.label === '收藏这家店')
+    await fixture.send(hint.message)
+    assert.deepEqual(sent, ['收藏店铺7'])
+    const result = { run_id: 'run1', session_id: 's', execution_status: 'completed', response: '已收藏' }
+    for (const shopId of [8, 7]) {
+      fixture.applyResult({ ...result, trade: { action: 'favorite_shop', status: 'completed',
+        result: { data: { shopId, favorite: true } } } })
+    }
+    assert.deepEqual(events, [['favorite', 7, true]])
+  } finally { fixture.dispose() }
+})
 
 test('logout while the profile request is pending cannot restore the old user', async () => {
   const reply = deferred()

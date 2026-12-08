@@ -129,6 +129,16 @@ public class OrderDomainService {
         this.paymentCancellationService = paymentCancellationService;
     }
 
+    public OrderPricingResult previewNormalOrder(CreateOrderCommand command, boolean autoCoupon) {
+        try {
+            return priceNormalOrder(buildCreateContext(TradeTypeConstants.NORMAL, command), autoCoupon);
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalStateException("normal order preview failed", e);
+        }
+    }
+
     @Transactional(rollbackFor = Exception.class)
     public CreateOrderResult createNormalOrder(CreateOrderCommand command) {
         if (command != null && command.getRequestId() != null) {
@@ -140,7 +150,8 @@ public class OrderDomainService {
                 if (!TradeTypeConstants.NORMAL.equals(existing.getTradeType())
                         || !java.util.Objects.equals(existing.getPackageId(), command.getPackageId())
                         || !java.util.Objects.equals(existing.getQuantity(), command.getQuantity())
-                        || !java.util.Objects.equals(existing.getUserCouponId(), command.getUserCouponId())) {
+                        || !java.util.Objects.equals(existing.getUserCouponId(), command.getUserCouponId())
+                        || (command.getExpectedPayAmount() != null && !command.getExpectedPayAmount().equals(existing.getPayAmount()))) {
                     throw new IllegalArgumentException("requestId already used with different order parameters");
                 }
                 return buildCreateOrderResult(existing);
@@ -152,17 +163,14 @@ public class OrderDomainService {
         String stockReleaseOperationId = null;
         try {
             OrderCreateContext context = buildCreateContext(TradeTypeConstants.NORMAL, command);
-            orderCreateCheckChain.checkNormalOrder(context);
-            if (command.getExpectedUnitPrice() != null
-                    && !command.getExpectedUnitPrice().equals(context.getPackageSnapshot().getPrice())) {
-                throw new IllegalArgumentException("package price changed; preview and confirm again");
+            OrderPricingResult pricingResult = priceNormalOrder(context, false);
+            if (command.isRequirePositivePayAmount() && pricingResult.getPayAmount() <= 0) {
+                throw new IllegalArgumentException("current payment flow requires a positive order amount");
             }
-            Long totalAmount = context.getPackageSnapshot().getPrice() * command.getQuantity();
-            UserCouponEntity userCoupon = couponService.validateCouponForOrder(command.getUserCouponId(), command.getUserId(), totalAmount, context.getPackageSnapshot());
-            context.setUserCoupon(userCoupon);
-
+            if (command.getExpectedPayAmount() != null && !command.getExpectedPayAmount().equals(pricingResult.getPayAmount())) {
+                throw new IllegalArgumentException("order pay amount changed; preview and confirm again");
+            }
             PackageTradeSnapshot snapshot = context.getPackageSnapshot();
-            OrderPricingResult pricingResult = orderPricingService.calculate(context);
             DiningOrderEntity order = orderFactory.createOrder(context.getTradeType(), command, snapshot, pricingResult);
             businessPackagePort.occupyPackageStock(command.getPackageId(), command.getQuantity(),
                     buildNormalStockOperationId(order.getOrderNo(), "OCCUPY"));
@@ -192,6 +200,21 @@ public class OrderDomainService {
             couponService.releaseCoupon(usedCouponId, command == null ? null : command.getUserId(), savedOrderId);
             throw new IllegalStateException("normal order create failed", e);
         }
+    }
+
+    private OrderPricingResult priceNormalOrder(OrderCreateContext context, boolean autoCoupon) throws Exception {
+        orderCreateCheckChain.checkNormalOrder(context);
+        CreateOrderCommand command = context.getCommand();
+        PackageTradeSnapshot snapshot = context.getPackageSnapshot();
+        if (command.getExpectedUnitPrice() != null && !command.getExpectedUnitPrice().equals(snapshot.getPrice())) {
+            throw new IllegalArgumentException("package price changed; preview and confirm again");
+        }
+        long totalAmount = snapshot.getPrice() * command.getQuantity();
+        UserCouponEntity userCoupon = autoCoupon && command.getUserCouponId() == null
+                ? couponService.findBestCouponForOrder(command.getUserId(), totalAmount, snapshot)
+                : couponService.validateCouponForOrder(command.getUserCouponId(), command.getUserId(), totalAmount, snapshot);
+        context.setUserCoupon(userCoupon);
+        return orderPricingService.calculate(context);
     }
 
     public OrderDetailEntity queryOrderDetail(Long orderId, Long userId) {
@@ -347,6 +370,10 @@ public class OrderDomainService {
                     replay.setLockCount(team.getLockCount()); replay.setCompleteCount(team.getCompleteCount()); }
                 return replay;
             }
+        }
+        if (command != null && command.isRequirePositivePayAmount()
+                && command.getExpectedUnitPrice() != null && command.getExpectedUnitPrice() <= 0) {
+            throw new IllegalArgumentException("current payment flow requires a positive order amount");
         }
         GroupBuyLockResult result = groupBuyLockOrderService.lockOrder(command);
         tradeEventPublisher.publish(TradeMqTopics.TRADE_ORDER_TOPIC,

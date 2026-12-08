@@ -11,7 +11,7 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from app.core.persistence import RuntimeDatabase
-from app.trade.actions import ActionResult
+from app.trade.actions import ACTION_TOOLS, ActionResult, is_legacy_refund_rejection
 
 
 class TradeStorage:
@@ -101,7 +101,9 @@ class TradeStorage:
             raise HTTPException(409, "交易幂等键与已确认参数不一致。")
         if row[1]:
             result = ActionResult.model_validate_json(row[1])
-            if result.status not in {"uncertain", "unauthorized"} or not recover:
+            legacy_refund = (identity.get("name") == ACTION_TOOLS["refund"]
+                             and is_legacy_refund_rejection(result.status, result.message))
+            if not recover or (result.status not in {"uncertain", "unauthorized"} and not legacy_refund):
                 return result
         elif not inserted and not recover:
             return ActionResult(status="uncertain", message="此前操作可能已提交，请恢复同一工作流核对结果。")
