@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections import Counter, deque
 
 from app.memory.entities import explicit_ids
-from app.orchestration.models import ExecutionPlan
+from app.orchestration.models import ExecutionPlan, TRADE_WORKFLOW_CAPABILITIES
 from app.orchestration.registry import resolve_capability
 from app.trade.product_intent import PRODUCT_ACTIONS
 
@@ -104,4 +104,8 @@ def validate_replan(previous: ExecutionPlan, revised: ExecutionPlan) -> Executio
         raise PlanValidationError("replan cannot change run_id")
     if revised.revision != previous.revision + 1:
         raise PlanValidationError("replan revision must increase by one")
+    if revised.goal != previous.goal:
+        raise PlanValidationError("replan cannot change the original goal")
+    if any(task.capability in TRADE_WORKFLOW_CAPABILITIES for plan in (previous, revised) for task in plan.tasks):
+        raise PlanValidationError("read-only recovery cannot include a transaction")
     return revised

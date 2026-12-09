@@ -1,9 +1,11 @@
 """Persistent control graph around a bounded DAG and confirmed Trade children."""
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import TypedDict
 
+from fastapi import HTTPException
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
@@ -16,11 +18,14 @@ from app.orchestration.composer import compose_execution_result
 from app.orchestration.executor import (
     ReadTaskExecutor,
     _execution_status,
+    _failed_task,
     _validate_completed_tasks_unchanged,
 )
-from app.orchestration.models import DagExecutionResult, ExecutionPlan, TaskResult
-from app.orchestration.validator import validate_plan, validate_replan
+from app.orchestration.models import DagExecutionResult, ExecutionPlan, TaskResult, TRADE_WORKFLOW_CAPABILITIES
+from app.orchestration.validator import PlanValidationError, validate_plan, validate_replan
 from app.trade.product_intent import parse_product_slots, split_review_content
+
+logger = logging.getLogger("food_agent.orchestration.graph")
 
 
 class FoodAgentState(TypedDict, total=False):
@@ -37,6 +42,7 @@ class FoodAgentState(TypedDict, total=False):
     waiting: dict
     phase: str
     replan_count: int
+    replan_attempts: int
     last_request_id: str
     output: dict
     resolved_entities: dict
@@ -67,9 +73,24 @@ def _session_history(state: dict) -> list[SessionTurn]:
             for item in state.get("session_history", [])]
 
 
+def _skip_blocked_tasks(plan: ExecutionPlan, results: dict[str, TaskResult]) -> None:
+    blocked = {task_id for task_id, result in results.items() if result.status in {"failed", "skipped"}}
+    remaining = [task for task in plan.tasks if task.id not in results]
+    while blocked:
+        skipped = [task for task in remaining if blocked.intersection(task.depends_on)]
+        blocked = {task.id for task in skipped}
+        for task in skipped:
+            results[task.id] = TaskResult(task_id=task.id, agent=task.agent, status="skipped",
+                                          error="required upstream task did not succeed")
+        remaining = [task for task in remaining if task.id not in blocked]
+
+
 def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
     executor = ReadTaskExecutor(registry=registry, max_parallel_tasks=settings.orchestration_max_parallel_tasks)
     memory = LongTermMemoryService(settings)
+
+    def is_read(task):
+        return task.capability not in TRADE_WORKFLOW_CAPABILITIES and registry[task.capability].execution == "read"
 
     def plan_node(state, runtime: Runtime[FoodAgentRuntime]):
         message = state["message"]
@@ -106,11 +127,10 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
             tasks.append(task.model_copy(update={"objective": objective, "trade_intent": intent}))
         plan = plan.model_copy(update={"tasks": tasks})
         validate_plan(plan, max_tasks=settings.orchestration_max_tasks, max_depth=settings.orchestration_max_depth)
-        if any(registry[t.capability].execution == "workflow" for t in plan.tasks) and not runtime.context["authorization"]:
-            from fastapi import HTTPException
+        if any(not is_read(task) for task in plan.tasks) and not runtime.context["authorization"]:
             raise HTTPException(401, "交易操作需要登录。")
         runtime.context["emit"]("plan_ready", {"tasks": [{"id": t.id, "agent": t.agent, "capability": t.capability, "depends_on": t.depends_on} for t in plan.tasks]})
-        return {"plan": plan.model_dump(), "results": {}, "resolved_intents": {}, "replan_count": 0,
+        return {"plan": plan.model_dump(), "results": {}, "resolved_intents": {}, "replan_count": 0, "replan_attempts": 0,
                 "user_profile": profile, "waiting": {}, "phase": "more",
                 "session_history": [t.model_dump() for t in selection.history],
                 "resolved_entities": selection.resolved, "reference_source": selection.source_turn_id,
@@ -127,7 +147,7 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
         contexts = {
             task.id: context
             for task in plan.tasks
-            if task.id not in completed and registry[task.capability].execution == "read"
+            if task.id not in completed and is_read(task)
             if (context := memory.context_for_task(
                 task.agent, task.objective, user_id, authorization, profile=profile,
                 historical_request=history_requested and (len(plan.tasks) == 1 or requests_history(task.objective)),
@@ -144,33 +164,40 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
             return {"phase": "memory"}
         plan = ExecutionPlan.model_validate(state["plan"])
         results = {k: TaskResult.model_validate(v) for k, v in state.get("results", {}).items()}
-        for task in plan.tasks:
-            if task.id not in results and any(d in results and results[d].status in {"failed", "skipped"} for d in task.depends_on):
-                results[task.id] = TaskResult(task_id=task.id, agent=task.agent, status="skipped", error="required upstream task did not succeed")
+        _skip_blocked_tasks(plan, results)
         ready = [t for t in plan.tasks if t.id not in results and all(d in results and results[d].status == "succeeded" for d in t.depends_on)]
-        reads = [t for t in ready if registry[t.capability].execution == "read"]
-        waiting, prepared = None, []
-        for task in reads[:settings.orchestration_max_parallel_tasks]:
+        reads = [t for t in ready if is_read(t)]
+        waiting, prepared, wave = None, [], {}
+        for task in reads:
+            if len(prepared) + len(wave) >= settings.orchestration_max_parallel_tasks:
+                break
             if task.capability == "trade.advise":
-                task, selection = adapter.prepare(task, results, state.get("resolved_intents", {}))
+                try:
+                    task, selection = adapter.prepare(task, results, state.get("resolved_intents", {}))
+                except (ValueError, HTTPException) as exc:
+                    error = f"invalid read task inputs: {exc.detail if isinstance(exc, HTTPException) else type(exc).__name__}"
+                    wave[task.id] = _failed_task(task, error)
+                    continue
                 if selection:
-                    waiting = selection
+                    waiting = waiting or selection
                     continue
             prepared.append(task)
         if prepared:
             for task in prepared:
                 ctx["emit"]("task_started", {"task_id": task.id, "agent": task.agent})
-            wave = executor.execute_wave(prepared, results, authorization=ctx["authorization"],
+            wave.update(executor.execute_wave(prepared, results, authorization=ctx["authorization"],
                     session_history=_session_history(state), memory_context_by_task=state["task_memory_context"],
                     user_message=state.get("planning_message", state["message"]),
-                    split_recommendations=sum(task.agent == "recommend" for task in plan.tasks) > 1)
+                    split_recommendations=sum(task.agent == "recommend" for task in plan.tasks) > 1,
+                    run_id=state["run_id"]))
+        if wave:
             results.update(wave)
             for result in wave.values():
                 ctx["emit"]("task_finished", {"task_id": result.task_id, "status": result.status})
             return {"results": {k: v.model_dump() for k, v in results.items()}, "phase": "more", "waiting": {}}
         if waiting:
             return {"results": {k: v.model_dump() for k, v in results.items()}, "waiting": waiting, "phase": "wait"}
-        workflows = [t for t in ready if registry[t.capability].execution == "workflow"]
+        workflows = [t for t in ready if not is_read(t)]
         if workflows:
             task, selection = adapter.prepare(workflows[0], results, state.get("resolved_intents", {}))
             if selection:
@@ -185,22 +212,39 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
             child = pending.payload["trade"]
             return {"results": {k: v.model_dump() for k, v in results.items()}, "waiting": {"type": "trade", "task_id": pending.task_id,
                     "trade": child, "message": child["response"]}, "phase": "wait"}
-        # Read replanning is bounded. It cannot add or replace an active transaction.
-        failures = [t for t in plan.tasks if t.required and results.get(t.id) and results[t.id].status in {"failed", "skipped"}]
-        if failures and not any(registry[t.capability].execution != "read" for t in plan.tasks) and state.get("replan_count", 0) < settings.orchestration_max_replans:
+        settled = {"results": {k: v.model_dump() for k, v in results.items()}, "waiting": {}}
+        attempts = state.get("replan_attempts", state.get("replan_count", 0))
+        required_failure = any(task.required and task.id in results and results[task.id].status == "failed"
+                               for task in plan.tasks)
+        if required_failure and attempts < settings.orchestration_max_replans and all(is_read(t) for t in plan.tasks):
+            return {**settled, "replan_attempts": attempts + 1, "phase": "replan"}
+        return {**settled, "phase": "end"}
+
+    def replan_node(state, runtime: Runtime[FoodAgentRuntime]):
+        ctx = runtime.context
+        ctx["lease_check"]()
+        plan = ExecutionPlan.model_validate(state["plan"])
+        results = {k: TaskResult.model_validate(v) for k, v in state["results"].items()}
+        try:
             revised = planner.replan(plan, list(results.values()))
-            if revised is not None:
-                validate_replan(plan, revised)
-                validate_plan(revised, max_tasks=settings.orchestration_max_tasks,
-                              max_depth=settings.orchestration_max_depth)
-                if any(registry[t.capability].execution != "read" for t in revised.tasks):
-                    raise ValueError("read-only recovery cannot add a transaction")
-                _validate_completed_tasks_unchanged(plan, revised, results)
-                results = {k: r for k, r in results.items() if r.status == "succeeded"}
-                ctx["emit"]("replanned", {"revision": revised.revision})
-                return {"plan": revised.model_dump(), "results": {k: v.model_dump() for k, v in results.items()},
-                        "replan_count": state.get("replan_count", 0) + 1, "phase": "memory"}
-        return {"results": {k: v.model_dump() for k, v in results.items()}, "waiting": {}, "phase": "end"}
+            if revised is None:
+                return {"phase": "end"}
+            revised = ExecutionPlan.model_validate(revised.model_dump())
+            validate_replan(plan, revised)
+            validate_plan(revised, max_tasks=settings.orchestration_max_tasks,
+                          max_depth=settings.orchestration_max_depth)
+            if any(not is_read(task) for task in revised.tasks):
+                raise PlanValidationError("read-only recovery cannot add a transaction")
+            _validate_completed_tasks_unchanged(plan, revised, results)
+        except Exception as exc:  # noqa: BLE001 - recovery must preserve settled results on failure
+            logger.warning("agent_replan_rejected revision=%s error=%s", plan.revision + 1, type(exc).__name__)
+            ctx["emit"]("replan_rejected", {"revision": plan.revision + 1})
+            return {"phase": "end"}
+        ctx["lease_check"]()
+        ctx["emit"]("replanned", {"revision": revised.revision})
+        return {"plan": revised.model_dump(),
+                "results": {k: v.model_dump() for k, v in results.items() if v.status == "succeeded"},
+                "replan_count": state.get("replan_count", 0) + 1, "phase": "memory"}
 
     def wait_node(state, runtime: Runtime[FoodAgentRuntime]):
         waiting = state["waiting"]
@@ -224,12 +268,16 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
         return {"output": execution_view(state)}
 
     graph = StateGraph(FoodAgentState, context_schema=FoodAgentRuntime)
-    for name, node in [("orchestrator", plan_node), ("memory", memory_node), ("schedule", schedule), ("wait", wait_node), ("compose_response", compose)]:
+    for name, node in [("orchestrator", plan_node), ("memory", memory_node), ("schedule", schedule),
+                       ("replan", replan_node), ("wait", wait_node), ("compose_response", compose)]:
         graph.add_node(name, node)
     graph.add_edge(START, "orchestrator")
     graph.add_edge("orchestrator", "memory")
     graph.add_edge("memory", "schedule")
-    graph.add_conditional_edges("schedule", lambda s: {"more": "schedule", "memory": "memory", "wait": "wait", "end": "compose_response"}[s["phase"]], ["schedule", "memory", "wait", "compose_response"])
+    graph.add_conditional_edges("schedule", lambda s: s["phase"], {
+        "more": "schedule", "memory": "memory", "wait": "wait", "replan": "replan", "end": "compose_response",
+    })
+    graph.add_conditional_edges("replan", lambda s: s["phase"], {"memory": "memory", "end": "compose_response"})
     graph.add_edge("wait", "schedule")
     graph.add_edge("compose_response", END)
     return graph.compile(checkpointer=checkpointer)

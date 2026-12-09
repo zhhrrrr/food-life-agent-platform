@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from app.core.config import get_settings
 from app.core.langsmith import redact, trace_inputs
 from app.core.metrics import TOOL_EXECUTIONS, TOOL_DURATION, TOOL_RETRIES
-from app.tools.budget import CURRENT_TOOL_BUDGET, CURRENT_TOOL_DEADLINE, ToolBudget, ToolBudgetExceeded
+from app.tools.budget import CURRENT_TOOL_BUDGET, CURRENT_TOOL_DEADLINE, ToolBudget, ToolBudgetExceeded, tool_deadline
 from app.tools.models import ToolCall, ToolContext, ToolExecution
 from app.tools.registry import ToolRegistry
 from app.tools.runtime import ToolAlreadyRunning, ToolCapacityExceeded, get_tool_pool
@@ -132,19 +132,21 @@ class ToolExecutor:
             return ToolExecution(call, "budget_exceeded", error="tool time budget exhausted",
                                  error_code="TOOL_BUDGET_EXCEEDED")
         deadline = time.monotonic() + timeout
+        inherited_deadline = CURRENT_TOOL_DEADLINE.get()
+        if inherited_deadline is not None:
+            deadline = min(deadline, inherited_deadline)
         inherited = copy_context()
 
         def run():
             def invoke():
-                token = CURRENT_TOOL_DEADLINE.set(deadline)
                 budget_token = CURRENT_TOOL_BUDGET.set(context.budget)
                 try:
-                    if time.monotonic() >= deadline:
-                        raise ToolBudgetExceeded("deadline expired before handler start")
-                    return handler(arguments, context)
+                    with tool_deadline(deadline):
+                        if time.monotonic() >= deadline:
+                            raise ToolBudgetExceeded("deadline expired before handler start")
+                        return handler(arguments, context)
                 finally:
                     CURRENT_TOOL_BUDGET.reset(budget_token)
-                    CURRENT_TOOL_DEADLINE.reset(token)
             return inherited.run(invoke)
 
         pool = self._pool or get_tool_pool(self.settings.tool_max_concurrent_calls)

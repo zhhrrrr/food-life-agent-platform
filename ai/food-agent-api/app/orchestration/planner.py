@@ -23,6 +23,7 @@ from app.orchestration.models import (
     ExecutionPlan,
     PlanDraft,
     PlanSource,
+    TRADE_WORKFLOW_CAPABILITIES,
     TaskResult,
 )
 from app.orchestration.registry import DEFAULT_CAPABILITY
@@ -191,7 +192,9 @@ class DynamicPlanner:
         plan: ExecutionPlan,
         results: list[TaskResult],
     ) -> ExecutionPlan | None:
-        if not self.settings.llm_router_enabled:
+        if not self.settings.llm_router_enabled or any(
+            task.capability in TRADE_WORKFLOW_CAPABILITIES for task in plan.tasks
+        ):
             return None
         try:
             draft = invoke_structured_output(
@@ -207,6 +210,12 @@ class DynamicPlanner:
                 revision=plan.revision + 1,
                 source="replan",
             )
+            completed_ids = {result.task_id for result in results if result.status == "succeeded"}
+            completed = [task for task in plan.tasks if task.id in completed_ids]
+            repairs = [task for task in revised.tasks if task.id not in completed_ids]
+            if not repairs:
+                return None
+            revised = revised.model_copy(update={"tasks": completed + repairs})
             validate_replan(plan, revised)
             _validate_grounded_ids(revised, plan.goal, results=results, previous=plan)
             return validate_plan(
@@ -692,10 +701,10 @@ def _replan_messages(
         (
             "system",
             (
-                "Repair the failed food-life execution DAG. Keep successful task IDs and their "
-                "original definitions unchanged, remove or replace failed branches, use only "
-                "registered read-only capabilities, and return a complete PlanDraft with no "
-                "dependency cycles."
+                "Repair the failed food-life execution DAG. Return a PlanDraft containing only "
+                "the unfinished tasks or their replacements. The scheduler will retain successful "
+                "tasks. Keep their IDs when referencing them as dependencies. Use only registered "
+                "read-only capabilities and ensure the combined DAG has no dependency cycles."
                 + _plan_output_instructions()
             ),
         ),

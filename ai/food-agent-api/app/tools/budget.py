@@ -1,6 +1,7 @@
 """Request-local tool budgets; credentials and mutable budgets are never persisted."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from threading import Lock
@@ -20,10 +21,15 @@ class ToolBudget:
         self._lock = Lock()
 
     def remaining(self) -> float:
+        now = monotonic()
         with self._lock:
             if self._deadline is None:
-                self._deadline = monotonic() + self.timeout_seconds
-            return max(0.0, self._deadline - monotonic())
+                self._deadline = now + self.timeout_seconds
+            deadline = self._deadline
+        inherited = CURRENT_TOOL_DEADLINE.get()
+        if inherited is not None:
+            deadline = min(deadline, inherited)
+        return max(0.0, deadline - now)
 
     def claim(self) -> None:
         if self.remaining() <= 0:
@@ -36,6 +42,16 @@ class ToolBudget:
 
 CURRENT_TOOL_BUDGET: ContextVar[ToolBudget | None] = ContextVar("tool_budget", default=None)
 CURRENT_TOOL_DEADLINE: ContextVar[float | None] = ContextVar("tool_deadline", default=None)
+
+
+@contextmanager
+def tool_deadline(deadline: float):
+    inherited = CURRENT_TOOL_DEADLINE.get()
+    token = CURRENT_TOOL_DEADLINE.set(min(deadline, inherited) if inherited is not None else deadline)
+    try:
+        yield
+    finally:
+        CURRENT_TOOL_DEADLINE.reset(token)
 
 
 def bounded_http_timeout(configured: float) -> float:

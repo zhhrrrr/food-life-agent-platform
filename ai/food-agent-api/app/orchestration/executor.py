@@ -3,10 +3,16 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, wait
+from dataclasses import dataclass, field
 from functools import partial
-from time import monotonic
+from threading import Lock
+from time import monotonic, sleep
 
+import httpx
 from langsmith import traceable
+from openai import APIConnectionError, APIStatusError
+from starlette.exceptions import HTTPException
+
 from app.core.langsmith import redact, trace_inputs
 
 from app.memory.entities import displayed_entity_groups
@@ -15,11 +21,46 @@ from app.orchestration.models import (
     ExecutionPlan,
     TaskArtifact,
     TaskResult,
+    TRADE_WORKFLOW_CAPABILITIES,
 )
 from app.orchestration.registry import CAPABILITY_REGISTRY, CapabilitySpec
-from app.tools.runtime import get_tool_pool
+from app.tools.budget import tool_deadline
+from app.tools.runtime import ToolAlreadyRunning, ToolCapacityExceeded, get_tool_pool
 
 logger = logging.getLogger("food_agent.orchestration.executor")
+RETRY_BACKOFF_SECONDS = 0.1
+RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in RETRYABLE_HTTP_STATUSES
+    if isinstance(exc, (HTTPException, APIStatusError)):
+        return exc.status_code in RETRYABLE_HTTP_STATUSES
+    return isinstance(exc, (ConnectionError, TimeoutError, httpx.NetworkError,
+                            httpx.TimeoutException, httpx.RemoteProtocolError, APIConnectionError))
+
+
+def _failed_task(task: AgentTask, error: str, *, attempts: int = 0) -> TaskResult:
+    return TaskResult(task_id=task.id, agent=task.agent, status="failed", attempts=attempts, error=error)
+
+
+@dataclass
+class _TaskBudget:
+    deadline: float
+    attempts: int = 0
+    lock: Lock = field(default_factory=Lock)
+
+    def start_attempt(self) -> bool:
+        with self.lock:
+            if monotonic() >= self.deadline:
+                return False
+            self.attempts += 1
+            return True
+
+    def timeout_result(self, task: AgentTask) -> TaskResult:
+        with self.lock:
+            return _failed_task(task, f"task timed out after {task.timeout_seconds:g}s", attempts=self.attempts)
 
 
 class ReadTaskExecutor:
@@ -32,8 +73,6 @@ class ReadTaskExecutor:
     ) -> None:
         self.registry = registry if registry is not None else CAPABILITY_REGISTRY
         self.max_parallel_tasks = max(1, max_parallel_tasks)
-
-
     def execute_wave(
         self,
         tasks: list[AgentTask],
@@ -44,83 +83,77 @@ class ReadTaskExecutor:
         memory_context_by_task: Mapping[str, dict],
         user_message: str = "",
         split_recommendations: bool = False,
+        run_id: str = "",
     ) -> dict[str, TaskResult]:
         pool = get_tool_pool(self.max_parallel_tasks, namespace="agent")
-        future_by_task: dict[Future[TaskResult], AgentTask] = {}
-        deadline_by_future: dict[Future[TaskResult], float] = {}
+        pending: dict[Future[TaskResult], tuple[AgentTask, _TaskBudget]] = {}
         wave_results: dict[str, TaskResult] = {}
         for task in tasks:
-            deadline = monotonic() + task.timeout_seconds
-            try:
-                future = pool.submit(partial(self._execute_task, task, completed, authorization,
-                                             session_history, memory_context_by_task.get(task.id, {}),
-                                             deadline, user_message, split_recommendations))
-            except RuntimeError as exc:
-                wave_results[task.id] = TaskResult(task_id=task.id, agent=task.agent,
-                    status="failed", attempts=0, error=f"agent worker unavailable: {exc}")
+            spec = self.registry.get(task.capability)
+            if spec is None or spec.agent != task.agent:
+                wave_results[task.id] = _failed_task(task, "unregistered task capability")
                 continue
-            future_by_task[future] = task
-            deadline_by_future[future] = deadline
-        pending = set(future_by_task)
+            if spec.execution != "read" or task.capability in TRADE_WORKFLOW_CAPABILITIES:
+                wave_results[task.id] = _failed_task(task, "controlled workflows cannot use the read executor")
+                continue
+            budget = _TaskBudget(monotonic() + task.timeout_seconds)
+            run_task = partial(self._execute_task, task, spec, completed, authorization, session_history,
+                               memory_context_by_task.get(task.id, {}), budget, user_message, split_recommendations)
+            try:
+                # The same logical task cannot overlap its own timed-out worker after Replan.
+                future = pool.submit(run_task, f"{run_id}:{task.id}") if run_id else pool.submit(run_task)
+            except ToolAlreadyRunning:
+                wave_results[task.id] = _failed_task(task, "previous task attempt is still running")
+                continue
+            except ToolCapacityExceeded:
+                wave_results[task.id] = _failed_task(task, "agent worker capacity exceeded")
+                continue
+            except RuntimeError:
+                wave_results[task.id] = _failed_task(task, "agent worker unavailable")
+                continue
+            pending[future] = task, budget
+
         while pending:
             now = monotonic()
-            expired = {
+            expired = [
                 future
-                for future in pending
-                if deadline_by_future[future] <= now and not future.done()
-            }
+                for future, (_, budget) in pending.items()
+                if budget.deadline <= now and not future.done()
+            ]
             for future in expired:
-                task = future_by_task[future]
+                task, budget = pending.pop(future)
                 future.cancel()
-                wave_results[task.id] = TaskResult(
-                    task_id=task.id,
-                    agent=task.agent,
-                    status="failed",
-                    attempts=1,
-                    error=f"task timed out after {task.timeout_seconds:g}s",
-                )
-            pending -= expired
+                wave_results[task.id] = budget.timeout_result(task)
             if not pending:
                 break
 
-            next_deadline = min(deadline_by_future[future] for future in pending)
+            next_deadline = min(budget.deadline for _, budget in pending.values())
             done, _ = wait(
                 pending,
                 timeout=max(0.0, next_deadline - monotonic()),
                 return_when=FIRST_COMPLETED,
             )
             for future in done:
-                pending.remove(future)
-                task = future_by_task[future]
+                task, budget = pending.pop(future)
                 try:
                     wave_results[task.id] = future.result()
                 except Exception as exc:  # noqa: BLE001 - isolate worker failures
-                    wave_results[task.id] = TaskResult(
-                        task_id=task.id,
-                        agent=task.agent,
-                        status="failed",
-                        attempts=task.max_attempts,
-                        error=f"{type(exc).__name__}: {exc}",
-                    )
+                    wave_results[task.id] = _failed_task(task, type(exc).__name__, attempts=budget.attempts)
         return wave_results
 
     @traceable(name="agent.task", process_inputs=trace_inputs, process_outputs=redact)
     def _execute_task(
         self,
         task: AgentTask,
+        spec: CapabilitySpec,
         completed: dict[str, TaskResult],
         authorization: str,
         session_history: list[object],
         memory_context: dict,
-        deadline: float,
+        budget: _TaskBudget,
         user_message: str = "",
         split_recommendations: bool = False,
     ) -> TaskResult:
-        spec = self.registry.get(task.capability)
-        if spec is None or spec.agent != task.agent:
-            raise ValueError(f"unregistered capability: {task.capability}")
-        if spec.execution != "read":
-            raise ValueError("controlled workflows cannot run in the retrying read executor")
         state = {
             "message": task.objective,
             "user_message": user_message,
@@ -135,20 +168,15 @@ class ReadTaskExecutor:
                 if dependency in completed
             },
         }
-        last_error = ""
-        attempts = 0
-        for attempt in range(1, task.max_attempts + 1):
-            if monotonic() >= deadline:
-                last_error = f"task timed out after {task.timeout_seconds:g}s"
-                break
-            attempts = attempt
+        while budget.start_attempt():
+            attempt = budget.attempts
             try:
-                payload = spec.handler(state)
-                if monotonic() >= deadline:
-                    last_error = f"task timed out after {task.timeout_seconds:g}s"
-                    break
+                with tool_deadline(budget.deadline):
+                    payload = spec.handler(state)
+                if monotonic() >= budget.deadline:
+                    return budget.timeout_result(task)
                 payload = {**payload, "entity_groups": [g.model_dump() for g in displayed_entity_groups(payload, task.id)]}
-                return TaskResult(
+                result = TaskResult(
                     task_id=task.id,
                     agent=task.agent,
                     status="succeeded",
@@ -156,22 +184,23 @@ class ReadTaskExecutor:
                     payload=payload,
                     artifact=TaskArtifact.from_payload(payload),
                 )
-            except Exception as exc:  # noqa: BLE001 - retry registered worker boundary
-                last_error = f"{type(exc).__name__}: {exc}"
+            except Exception as exc:  # noqa: BLE001 - classify failures at the registered worker boundary
+                if monotonic() >= budget.deadline:
+                    return budget.timeout_result(task)
+                retryable = _is_transient_error(exc)
                 logger.warning(
-                    "agent_task_failed task_id=%s agent=%s attempt=%s error=%s",
-                    task.id,
-                    task.agent,
-                    attempt,
-                    type(exc).__name__,
+                    "agent_task_failed task_id=%s agent=%s attempt=%s retryable=%s error=%s",
+                    task.id, task.agent, attempt, retryable, type(exc).__name__,
                 )
-        return TaskResult(
-            task_id=task.id,
-            agent=task.agent,
-            status="failed",
-            attempts=attempts,
-            error=last_error,
-        )
+                if not retryable or attempt == task.max_attempts:
+                    return _failed_task(task, type(exc).__name__, attempts=attempt)
+                delay = RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1)
+                if monotonic() + delay >= budget.deadline:
+                    return budget.timeout_result(task)
+                sleep(delay)
+            else:
+                return result if monotonic() < budget.deadline else budget.timeout_result(task)
+        return budget.timeout_result(task)
 
 
 def _validate_completed_tasks_unchanged(

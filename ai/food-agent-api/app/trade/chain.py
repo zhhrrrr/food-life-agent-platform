@@ -525,6 +525,7 @@ def _tool_execution_result(
         status=status,
         message=message,
         error_code=execution.error_code,
+        retryable=execution.retryable,
     )
 
 

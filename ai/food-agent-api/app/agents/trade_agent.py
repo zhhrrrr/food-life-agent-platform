@@ -16,6 +16,18 @@ class TradeAgentInput(TypedDict, total=False):
     trade_intent: dict[str, object]
 
 
+class TradeReadUnavailable(ConnectionError):
+    """A temporary gateway failure prevented this task from obtaining usable facts."""
+
+
+def _require_available_facts(payload: dict[str, object]) -> dict[str, object]:
+    if not payload.get("facts") and any(
+        item.get("retryable") is True for item in payload.get("query_statuses", [])
+    ):
+        raise TradeReadUnavailable("Java Gateway read temporarily unavailable")
+    return payload
+
+
 def _purchase_reader() -> PurchaseReader:
     settings = get_settings()
     return PurchaseReader(TradeGatewayClient(settings), settings)
@@ -25,18 +37,23 @@ def trade_agent_node(state: TradeAgentInput) -> dict[str, object]:
     if state.get("trade_intent"):
         intent = TradeIntent.model_validate(state["trade_intent"])
         result = _purchase_reader().query(intent, state.get("authorization", ""))
-        return query_results_payload([result])
-    return TradeChain().run(
+        return _require_available_facts(query_results_payload([result]))
+    result = TradeChain().run(
         state["message"],
         authorization=state.get("authorization", ""),
         upstream_artifacts=state.get("upstream_artifacts", {}),
         session_history=state.get("session_history", []),
     ).model_dump()
+    return _require_available_facts(result)
 
 
 def trade_advise_node(state: TradeAgentInput) -> dict[str, object]:
     intent = TradeIntent.model_validate(state["trade_intent"])
     data = _purchase_reader().advise(intent, state.get("authorization", ""))
-    payload = query_results_payload([GatewayQueryResult.model_validate(fact) for fact in data["facts"].values()])
+    facts = {name: GatewayQueryResult.model_validate(fact) for name, fact in data["facts"].items()}
+    snapshot = facts.get("trade_get_package_snapshot")
+    if snapshot is not None and not snapshot.has_data and snapshot.retryable:
+        raise TradeReadUnavailable("Package snapshot temporarily unavailable")
+    payload = _require_available_facts(query_results_payload(list(facts.values())))
     return {**payload, "response": purchase_advice_summary(data), "purchase_options": data["options"],
             "rag_mode": "trade_purchase_advice"}

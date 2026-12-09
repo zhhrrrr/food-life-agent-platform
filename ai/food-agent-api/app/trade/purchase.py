@@ -60,7 +60,8 @@ class PurchaseReader:
             item = by_name.get(call.name)
             results[call.name] = (item.result if item and item.succeeded and isinstance(item.result, GatewayQueryResult)
                 else GatewayQueryResult(capability=call.name, status="unavailable",
-                    message="交易查询未完成，请稍后重试。", error_code=item.error_code if item else "TOOL_CALL_LIMIT"))
+                    message="交易查询未完成，请稍后重试。", error_code=item.error_code if item else "TOOL_CALL_LIMIT",
+                    retryable=bool(item and item.retryable)))
         return results
 
     def fact(self, name: str, authorization: str, **arguments) -> dict:

@@ -9,6 +9,7 @@ from app.trade.intent import TradeIntent
 
 AgentName = Literal["recommend", "support", "trade", "general"]
 PlanSource = Literal["semantic", "llm", "rules", "replan"]
+TRADE_WORKFLOW_CAPABILITIES = frozenset({"trade.workflow", "trade.product"})
 TaskStatus = Literal[
     "pending",
     "running",
@@ -28,7 +29,11 @@ class AgentTask(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
     required: bool = True
     timeout_seconds: float = Field(default=90.0, gt=0, le=300.0)
-    max_attempts: int = Field(default=1, ge=1, le=3)
+    max_attempts: int = Field(
+        default_factory=lambda fields: 1 if fields.get("capability") in TRADE_WORKFLOW_CAPABILITIES else 3,
+        ge=1,
+        le=3,
+    )
     trade_intent: TradeIntent | None = None
     input_refs: dict[str, str] = Field(default_factory=dict)
 

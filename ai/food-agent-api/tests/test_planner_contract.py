@@ -167,7 +167,26 @@ def test_replan_ids_must_be_grounded_in_the_goal_or_successful_artifacts():
                         artifact=TaskArtifact(package_ids=[42]))
     revised = p.replan(initial, [result])
     assert revised is not None
-    assert revised.tasks[0].objective == "查询套餐42库存"
+    assert revised.tasks[0] == initial.tasks[0]
+    assert revised.tasks[1].objective == "查询套餐42库存"
+
+
+def test_replan_preserves_the_checkpointed_definition_of_a_successful_task():
+    completed = AgentTask(id="producer", agent="recommend", capability="recommend.run",
+                          objective="推荐套餐", max_attempts=1, timeout_seconds=15)
+    failed = AgentTask(id="policy", agent="support", capability="support.run",
+                       objective="解释拼团规则", depends_on=[completed.id])
+    initial = ExecutionPlan(run_id="run-12345678", goal="推荐套餐并解释拼团规则",
+                            source="rules", confidence=1, reason="test", tasks=[completed, failed])
+    p = planner({**task("policy", "support", "support.run", "解释成团条件"), "depends_on": ["producer"]})
+    revised = p.replan(initial, [
+        TaskResult(task_id="producer", agent="recommend", status="succeeded"),
+        TaskResult(task_id="policy", agent="support", status="failed"),
+    ])
+
+    assert revised is not None
+    assert revised.tasks[0] == completed
+    assert revised.tasks[1].depends_on == ["producer"]
 
 
 @pytest.mark.parametrize("field,reference,capability", [

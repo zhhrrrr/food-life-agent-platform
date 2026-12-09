@@ -12,7 +12,10 @@ from app.memory.session_memory import AgentMemoryClient, SessionTurn
 from app.orchestration.models import AgentTask, ExecutionPlan, PlanDraft
 from app.orchestration.planner import DynamicPlanner
 from app.orchestration.registry import CapabilitySpec
+from app.orchestration.service import OrchestrationService
+from app.orchestration.trade_adapter import TradeWorkflowAdapter
 from app.orchestration.validator import PlanValidationError, validate_plan
+from app.trade.intent import TradeIntent
 
 
 def _plan(*tasks: AgentTask, revision: int = 1) -> ExecutionPlan:
@@ -27,7 +30,7 @@ def _plan(*tasks: AgentTask, revision: int = 1) -> ExecutionPlan:
     )
 
 
-def _execute_read_plan(plan, registry, *, max_replans=0, replanner=None, authorization=""):
+def _execute_read_plan(plan, registry, *, max_replans=0, replanner=None, authorization="", adapter=None):
     """Exercise the same scheduler as HTTP runs, with in-memory checkpoints."""
     class FixedPlanner:
         def plan(self, message, history=None):
@@ -38,7 +41,7 @@ def _execute_read_plan(plan, registry, *, max_replans=0, replanner=None, authori
 
     graph = build_food_graph(
         Settings(long_term_memory_enabled=bool(authorization), orchestration_max_replans=max_replans),
-        InMemorySaver(), planner=FixedPlanner(), registry=registry, adapter=None,
+        InMemorySaver(), planner=FixedPlanner(), registry=registry, adapter=adapter,
     )
     state = graph.invoke(
         {"message": plan.goal, "run_id": plan.run_id, "user_id": "1", "session_id": "test"},
@@ -410,6 +413,187 @@ def test_executor_applies_one_bounded_replan() -> None:
     assert result["plan_revision"] == 2
     assert result["replan_count"] == 1
     assert calls == {"broken": 1, "replacement": 1}
+
+
+def test_skipped_required_descendants_do_not_trigger_replan_for_optional_failure():
+    optional = AgentTask(id="source", agent="recommend", capability="recommend.run", objective="optional", required=False)
+    middle = AgentTask(id="middle", agent="support", capability="support.run", objective="policy", depends_on=["source"])
+    downstream = AgentTask(id="last", agent="trade", capability="trade.query", objective="facts", depends_on=["middle"])
+    replan_calls = []
+
+    def fail(_):
+        raise ValueError("invalid lookup")
+
+    def unexpected(*_):
+        raise AssertionError("a skipped branch must not be executed or trigger Replan")
+
+    def replan(plan, _):
+        replan_calls.append(plan.revision)
+        return None
+
+    result = _execute_read_plan(_plan(downstream, middle, optional), {
+        "recommend.run": CapabilitySpec("recommend", fail),
+        "support.run": CapabilitySpec("support", unexpected),
+        "trade.query": CapabilitySpec("trade", unexpected),
+    }, max_replans=1, replanner=replan)
+
+    assert replan_calls == []
+    assert [(entry["status"], entry["attempts"]) for entry in result["task_results"]] == [
+        ("skipped", 0), ("skipped", 0), ("failed", 1),
+    ]
+
+
+def test_replan_waits_for_later_read_wave_and_persists_successful_artifact(tmp_path, monkeypatch):
+    broken = AgentTask(id="broken", agent="support", capability="support.run", objective="unavailable")
+    successful = AgentTask(id="candidate", agent="recommend", capability="recommend.run", objective="find package")
+    calls = []
+
+    class Planner:
+        def plan(self, message, history=None):
+            return _plan(broken, successful)
+
+        def replan(self, plan, results):
+            calls.append("replan")
+            assert {result.task_id: result.attempts for result in results} == {"broken": 3, "candidate": 1}
+            repaired = broken.model_copy(update={"objective": "recover", "depends_on": [successful.id]})
+            return plan.model_copy(update={"revision": 2, "tasks": [successful, repaired]})
+
+    def support(state):
+        calls.append(state["message"])
+        if state["message"] == "unavailable":
+            raise ConnectionError("temporarily unavailable")
+        assert state["upstream_artifacts"]["candidate"]["package_ids"] == [42]
+        return {"response": "recovered"}
+
+    def recommend(_):
+        calls.append("recommend")
+        return {"response": "candidate", "references": [{"id": "package-42"}]}
+
+    monkeypatch.setattr("app.orchestration.executor.sleep", lambda _: None)
+    settings = Settings(orchestration_checkpoint_path=str(tmp_path / "runtime.sqlite"),
+                        orchestration_max_parallel_tasks=1)
+    registry = {"support.run": CapabilitySpec("support", support),
+                "recommend.run": CapabilitySpec("recommend", recommend)}
+    service = OrchestrationService(settings, planner=Planner(), registry=registry)
+    try:
+        result = service.turn(user_id="7", session_id="s", authorization="", request_id="r", message="test")
+        assert result["execution_status"] == "completed"
+    finally:
+        service.close()
+
+    restored = OrchestrationService(settings, planner=Planner(), registry=registry)
+    try:
+        config = restored.config("7", result["run_id"], "s")
+        snapshot = restored.graph.get_state(config).values
+        assert snapshot["plan"]["revision"] == 2
+        assert snapshot["results"]["candidate"]["artifact"]["package_ids"] == [42]
+        assert snapshot["replan_attempts"] == 1
+        assert calls == ["unavailable", "unavailable", "unavailable", "recommend", "replan", "recover"]
+    finally:
+        restored.close()
+
+
+def test_dag_with_trade_write_is_excluded_from_replan():
+    read = AgentTask(id="read", agent="support", capability="support.run", objective="policy")
+    write = AgentTask(id="buy", agent="trade", capability="trade.workflow", objective="purchase",
+                      trade_intent=TradeIntent(action="create"), depends_on=["read"])
+    replan_calls = []
+
+    def failed(_):
+        raise ValueError("invalid policy target")
+
+    def forbidden(_):
+        raise AssertionError("trade writes cannot enter the worker")
+
+    def replan(plan, _):
+        replan_calls.append(plan.revision)
+        return None
+
+    result = _execute_read_plan(_plan(read, write), {
+        "support.run": CapabilitySpec("support", failed),
+        "trade.workflow": CapabilitySpec("trade", forbidden, execution="workflow"),
+    }, max_replans=1, replanner=replan, authorization="Bearer token")
+
+    assert replan_calls == []
+    assert [item["status"] for item in result["task_results"]] == ["failed", "skipped"]
+    assert result["replan_count"] == 0
+
+
+def test_replan_rejects_trade_write_proposed_for_a_failed_read():
+    read = AgentTask(id="read", agent="support", capability="support.run", objective="policy")
+    write = AgentTask(id="buy", agent="trade", capability="trade.workflow", objective="purchase",
+                      trade_intent=TradeIntent(action="create"))
+    revisions = []
+
+    def propose_write(plan, _):
+        revisions.append(plan.revision)
+        return plan.model_copy(update={"revision": 2, "tasks": [write]})
+
+    def failed(_):
+        raise ValueError("invalid policy target")
+
+    def forbidden(_):
+        raise AssertionError("trade write entered the generic worker")
+
+    result = _execute_read_plan(_plan(read), {
+        "support.run": CapabilitySpec("support", failed),
+        "trade.workflow": CapabilitySpec("trade", forbidden, execution="workflow"),
+    }, max_replans=1, replanner=propose_write, authorization="Bearer token")
+
+    assert revisions == [1]
+    assert result["plan_revision"] == 1 and result["execution_status"] == "failed"
+    assert [item["task_id"] for item in result["task_results"]] == ["read"]
+
+
+def test_read_plan_input_error_is_settled_before_replan():
+    producer = AgentTask(id="candidate", agent="recommend", capability="recommend.run", objective="find package")
+    advice = AgentTask(id="advise", agent="trade", capability="trade.advise", objective="compare options",
+                       trade_intent=TradeIntent(action="advise", package_id=7),
+                       depends_on=["candidate"], input_refs={"package_id": "candidate.package_ids"})
+    attempts_at_replan = []
+
+    def inspect_failure(plan, results):
+        attempts_at_replan.extend(result.attempts for result in results if result.task_id == "advise")
+        return None
+
+    def forbidden(_):
+        raise AssertionError("conflicting input reached the handler")
+
+    result = _execute_read_plan(_plan(producer, advice), {
+        "recommend.run": CapabilitySpec("recommend", lambda _: {
+            "response": "candidate", "references": [{"id": "package-42"}]}),
+        "trade.advise": CapabilitySpec("trade", forbidden),
+    }, max_replans=1, replanner=inspect_failure, adapter=TradeWorkflowAdapter(Settings()))
+
+    assert attempts_at_replan == [0]
+    assert [item["status"] for item in result["task_results"]] == ["succeeded", "failed"]
+
+
+def test_waiting_for_read_input_does_not_block_an_independent_ready_task():
+    advice = AgentTask(id="advise", agent="trade", capability="trade.advise", objective="compare options",
+                       trade_intent=TradeIntent(action="advise"))
+    recommendation = AgentTask(id="candidate", agent="recommend", capability="recommend.run", objective="find package")
+
+    class Planner:
+        def plan(self, message, history=None):
+            return _plan(advice, recommendation)
+
+    def forbidden(_):
+        raise AssertionError("the advice task still needs a package ID")
+
+    settings = Settings(orchestration_max_parallel_tasks=1)
+    graph = build_food_graph(settings, InMemorySaver(), planner=Planner(), adapter=TradeWorkflowAdapter(settings),
+                            registry={"trade.advise": CapabilitySpec("trade", forbidden),
+                                      "recommend.run": CapabilitySpec("recommend", lambda _: {"response": "ok"})})
+    state = graph.invoke(
+        {"message": "test", "run_id": "wait-test", "user_id": "7", "session_id": "s"},
+        {"configurable": {"thread_id": "wait-test"}},
+        context={"authorization": "", "lease_check": lambda: None,
+                 "paused": lambda: False, "emit": lambda *args: None},
+    )
+
+    assert state["waiting"]["task_id"] == "advise"
+    assert state["results"]["candidate"]["status"] == "succeeded"
 
 
 def test_replan_retrieves_memory_for_changed_task_objective(monkeypatch) -> None:

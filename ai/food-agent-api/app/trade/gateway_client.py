@@ -9,6 +9,7 @@ from app.core.config import Settings, get_settings
 from app.tools.budget import bounded_http_timeout
 
 logger = logging.getLogger("food_agent.trade.gateway")
+TRANSIENT_UPSTREAM_CODES = {"408", "429", "500", "502", "503", "504"}
 
 GatewayQueryStatus = Literal[
     "success",
@@ -276,6 +277,7 @@ class TradeGatewayClient:
                 message="未查询到对应业务数据。",
             )
         if response.status_code != 200:
+            retryable = str(response.status_code) in TRANSIENT_UPSTREAM_CODES
             logger.warning(
                 "trade_gateway_unavailable capability=%s path=%s status_code=%s",
                 capability,
@@ -287,8 +289,8 @@ class TradeGatewayClient:
                 status="unavailable",
                 endpoint=path,
                 message="Java Gateway 查询暂不可用。",
-                retryable=response.status_code in {429, 500, 502, 503, 504},
-                error_code="TOOL_UPSTREAM_TRANSIENT" if response.status_code in {429, 500, 502, 503, 504} else "TOOL_UPSTREAM_REJECTED",
+                retryable=retryable,
+                error_code="TOOL_UPSTREAM_TRANSIENT" if retryable else "TOOL_UPSTREAM_REJECTED",
             )
 
         try:
@@ -298,13 +300,14 @@ class TradeGatewayClient:
             code = str(payload.get("code", ""))
             if code != "0000":
                 status: GatewayQueryStatus = "not_found" if code == "404" else "unavailable"
+                retryable = code in TRANSIENT_UPSTREAM_CODES
                 return GatewayQueryResult(
                     capability=capability,
                     status=status,
                     endpoint=path,
                     message=str(payload.get("message") or "Java 业务查询失败。"),
-                    retryable=code in {"429", "500", "502", "503", "504"},
-                    error_code="TOOL_UPSTREAM_TRANSIENT" if code in {"429", "500", "502", "503", "504"} else "TOOL_BUSINESS_REJECTED",
+                    retryable=retryable,
+                    error_code="TOOL_UPSTREAM_TRANSIENT" if retryable else "TOOL_BUSINESS_REJECTED",
                 )
             data = payload.get("data")
         except (TypeError, ValueError):
