@@ -10,7 +10,7 @@ from langgraph.types import interrupt
 
 from app.memory.conversation import select_conversation
 from app.memory.entities import LABELS, explicit_ids
-from app.memory.long_term_memory import LongTermMemoryService
+from app.memory.long_term_memory import LongTermMemoryService, requests_history
 from app.memory.session_memory import SessionTurn
 from app.orchestration.composer import compose_execution_result
 from app.orchestration.executor import (
@@ -32,7 +32,8 @@ class FoodAgentState(TypedDict, total=False):
     plan: dict
     results: dict
     resolved_intents: dict
-    memory_context: dict
+    user_profile: dict
+    task_memory_context: dict
     waiting: dict
     phase: str
     replan_count: int
@@ -68,6 +69,7 @@ def _session_history(state: dict) -> list[SessionTurn]:
 
 def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
     executor = ReadTaskExecutor(registry=registry, max_parallel_tasks=settings.orchestration_max_parallel_tasks)
+    memory = LongTermMemoryService(settings)
 
     def plan_node(state, runtime: Runtime[FoodAgentRuntime]):
         message = state["message"]
@@ -80,7 +82,10 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
             message = command + "\n补充：" + reply.get("message", "")
             selection = select_conversation(message, _session_history(state))
         planning_message = selection.resolve_message(message) + review_content
-        plan = planner.plan(planning_message, history=selection.history).model_copy(update={"run_id": state["run_id"]})
+        profile = memory.load_profile(state["user_id"], runtime.context["authorization"])
+        planning_context = {"profile": profile} if profile else {}
+        plan = planner.plan(planning_message, history=selection.history, **planning_context).model_copy(
+            update={"run_id": state["run_id"]})
         tasks = []
         for task in plan.tasks:
             objective = task.objective
@@ -106,22 +111,37 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
             raise HTTPException(401, "交易操作需要登录。")
         runtime.context["emit"]("plan_ready", {"tasks": [{"id": t.id, "agent": t.agent, "capability": t.capability, "depends_on": t.depends_on} for t in plan.tasks]})
         return {"plan": plan.model_dump(), "results": {}, "resolved_intents": {}, "replan_count": 0,
-                "memory_context": {}, "waiting": {}, "phase": "more",
+                "user_profile": profile, "waiting": {}, "phase": "more",
                 "session_history": [t.model_dump() for t in selection.history],
                 "resolved_entities": selection.resolved, "reference_source": selection.source_turn_id,
                 "context_expansion_reason": selection.expansion_reason, "planning_message": planning_message}
 
     def memory_node(state, runtime: Runtime[FoodAgentRuntime]):
         plan = ExecutionPlan.model_validate(state["plan"])
-        context = LongTermMemoryService(settings).context_for((t.agent for t in plan.tasks), state["message"],
-                         state["user_id"], runtime.context["authorization"])
-        return {"memory_context": context}
+        user_id, authorization = state["user_id"], runtime.context["authorization"]
+        profile = state.get("user_profile")
+        if profile is None:  # Runs checkpointed before profiles were loaded at planning time.
+            profile = memory.load_profile(user_id, authorization)
+        completed = state.get("results", {})
+        history_requested = requests_history(state.get("planning_message", state["message"]))
+        contexts = {
+            task.id: context
+            for task in plan.tasks
+            if task.id not in completed and registry[task.capability].execution == "read"
+            if (context := memory.context_for_task(
+                task.agent, task.objective, user_id, authorization, profile=profile,
+                historical_request=history_requested and (len(plan.tasks) == 1 or requests_history(task.objective)),
+            ))
+        }
+        return {"user_profile": profile, "task_memory_context": contexts}
 
     def schedule(state, runtime: Runtime[FoodAgentRuntime]):
         ctx = runtime.context
         ctx["lease_check"]()
         if ctx["paused"]():
             return {"waiting": {"type": "paused", "message": "协作任务已暂停，可恢复原运行。"}, "phase": "wait"}
+        if "task_memory_context" not in state:
+            return {"phase": "memory"}
         plan = ExecutionPlan.model_validate(state["plan"])
         results = {k: TaskResult.model_validate(v) for k, v in state.get("results", {}).items()}
         for task in plan.tasks:
@@ -141,8 +161,9 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
             for task in prepared:
                 ctx["emit"]("task_started", {"task_id": task.id, "agent": task.agent})
             wave = executor.execute_wave(prepared, results, authorization=ctx["authorization"],
-                    session_history=_session_history(state), memory_context_by_agent=state.get("memory_context", {}),
-                    user_message=state.get("planning_message", state["message"]))
+                    session_history=_session_history(state), memory_context_by_task=state["task_memory_context"],
+                    user_message=state.get("planning_message", state["message"]),
+                    split_recommendations=sum(task.agent == "recommend" for task in plan.tasks) > 1)
             results.update(wave)
             for result in wave.values():
                 ctx["emit"]("task_finished", {"task_id": result.task_id, "status": result.status})
@@ -178,7 +199,7 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
                 results = {k: r for k, r in results.items() if r.status == "succeeded"}
                 ctx["emit"]("replanned", {"revision": revised.revision})
                 return {"plan": revised.model_dump(), "results": {k: v.model_dump() for k, v in results.items()},
-                        "replan_count": state.get("replan_count", 0) + 1, "phase": "more"}
+                        "replan_count": state.get("replan_count", 0) + 1, "phase": "memory"}
         return {"results": {k: v.model_dump() for k, v in results.items()}, "waiting": {}, "phase": "end"}
 
     def wait_node(state, runtime: Runtime[FoodAgentRuntime]):
@@ -208,7 +229,7 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
     graph.add_edge(START, "orchestrator")
     graph.add_edge("orchestrator", "memory")
     graph.add_edge("memory", "schedule")
-    graph.add_conditional_edges("schedule", lambda s: {"more": "schedule", "wait": "wait", "end": "compose_response"}[s["phase"]], ["schedule", "wait", "compose_response"])
+    graph.add_conditional_edges("schedule", lambda s: {"more": "schedule", "memory": "memory", "wait": "wait", "end": "compose_response"}[s["phase"]], ["schedule", "memory", "wait", "compose_response"])
     graph.add_edge("wait", "schedule")
     graph.add_edge("compose_response", END)
     return graph.compile(checkpointer=checkpointer)

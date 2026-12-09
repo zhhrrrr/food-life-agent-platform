@@ -394,6 +394,8 @@ def test_recommend_agent_uses_chain_result(monkeypatch) -> None:
             message: str,
             session_history: list[object] | None = None,
             memory_context: dict | None = None,
+            *,
+            task_objective: str = "",
         ) -> AgentChainResult:
             assert message == "\u63a8\u8350\u5ddd\u83dc"
             assert session_history == []

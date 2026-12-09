@@ -5,8 +5,11 @@ from time import sleep
 from app.core.config import Settings
 from langgraph.checkpoint.memory import InMemorySaver
 
+from app.agents.support_agent import support_agent_node
 from app.graph.food_graph import build_food_graph, execution_view
-from app.orchestration.models import AgentTask, ExecutionPlan
+from app.memory.long_term_memory import LongTermMemoryService
+from app.memory.session_memory import AgentMemoryClient, SessionTurn
+from app.orchestration.models import AgentTask, ExecutionPlan, PlanDraft
 from app.orchestration.planner import DynamicPlanner
 from app.orchestration.registry import CapabilitySpec
 from app.orchestration.validator import PlanValidationError, validate_plan
@@ -24,7 +27,7 @@ def _plan(*tasks: AgentTask, revision: int = 1) -> ExecutionPlan:
     )
 
 
-def _execute_read_plan(plan, registry, *, max_replans=0, replanner=None):
+def _execute_read_plan(plan, registry, *, max_replans=0, replanner=None, authorization=""):
     """Exercise the same scheduler as HTTP runs, with in-memory checkpoints."""
     class FixedPlanner:
         def plan(self, message, history=None):
@@ -34,13 +37,13 @@ def _execute_read_plan(plan, registry, *, max_replans=0, replanner=None):
             return replanner(current, results) if replanner else None
 
     graph = build_food_graph(
-        Settings(long_term_memory_enabled=False, orchestration_max_replans=max_replans),
+        Settings(long_term_memory_enabled=bool(authorization), orchestration_max_replans=max_replans),
         InMemorySaver(), planner=FixedPlanner(), registry=registry, adapter=None,
     )
     state = graph.invoke(
         {"message": plan.goal, "run_id": plan.run_id, "user_id": "1", "session_id": "test"},
         {"configurable": {"thread_id": plan.run_id}},
-        context={"authorization": "", "lease_check": lambda: None,
+        context={"authorization": authorization, "lease_check": lambda: None,
                  "paused": lambda: False, "emit": lambda kind, payload: None},
     )
     return execution_view(state)
@@ -54,6 +57,66 @@ def test_rules_planner_builds_recommend_then_trade_dag() -> None:
     assert [task.agent for task in plan.tasks] == ["recommend", "trade"]
     assert plan.tasks[1].depends_on == ["recommend_candidates"]
     assert plan.source == "rules"
+
+
+def test_planning_reads_profile_once_and_same_agent_tasks_recall_separate_events(monkeypatch) -> None:
+    calls = []
+    message = "Compare two-person Sichuan and Cantonese dinner options under 120 yuan."
+    objectives = {
+        "sichuan": "Find Sichuan dinner options for two under 120 yuan",
+        "cantonese": "Find Cantonese dinner options for two under 120 yuan",
+    }
+
+    def load_profile(self, authorization):
+        calls.append("profile")
+        return [
+            {"memoryKey": "allergy", "valueJson": '{"values":["peanuts"]}'},
+            {"memoryKey": "budget", "valueJson": '{"max_yuan":80,"budget_type":"total"}'},
+        ]
+
+    def draft(*, messages, **kwargs):
+        calls.append("plan")
+        context = "\n".join(content for _, content in messages[:-1])
+        has_context = "peanuts" in context and "Dinner for two" in context
+        return PlanDraft.model_validate({"tasks": [
+            {"id": key, "agent": "recommend", "capability": "recommend.run",
+             "objective": objective + (" excluding peanuts" if has_context else "")}
+            for key, objective in objectives.items()
+        ]})
+
+    def events(self, authorization, *, query="", ids=None):
+        calls.append(query)
+        return [{"eventId": key, "eventType": "visit", "content": objective}
+                for key, objective in objectives.items() if query.startswith(objective)]
+
+    def recommend(state):
+        context = state["memory_context"]
+        return {"response": state["message"], "memory_ids": [item["event_id"] for item in context["events"]],
+                "allergy": context["profile"]["allergy"], "split_recommendations": state["split_recommendations"]}
+
+    monkeypatch.setattr(AgentMemoryClient, "load_profile", load_profile)
+    monkeypatch.setattr(AgentMemoryClient, "events", events)
+    monkeypatch.setattr("app.orchestration.planner.invoke_structured_output", draft)
+    monkeypatch.setattr("app.memory.long_term_memory.RagEmbeddingService.embed_query", lambda self, text: [1.0])
+    monkeypatch.setattr("app.memory.long_term_memory.UserMemoryVectorStore.search", lambda *args, **kwargs: [])
+    settings = Settings(long_term_memory_enabled=True, llm_router_enabled=True)
+    graph = build_food_graph(settings, InMemorySaver(), planner=DynamicPlanner(settings),
+                            registry={"recommend.run": CapabilitySpec("recommend", recommend)}, adapter=None)
+    state = graph.invoke(
+        {"message": message, "run_id": "run-memory", "user_id": "7", "session_id": "test",
+         "session_history": [SessionTurn(user="Dinner for two", assistant="Any cuisines?").model_dump()]},
+        {"configurable": {"thread_id": "run-memory"}},
+        context={"authorization": "Bearer token", "lease_check": lambda: None,
+                 "paused": lambda: False, "emit": lambda kind, payload: None},
+    )
+    assert calls == ["profile", "plan", *(objective + " excluding peanuts" for objective in objectives.values())]
+    assert state["plan"]["goal"] == message
+    for key, objective in objectives.items():
+        payload = state["results"][key]["payload"]
+        assert payload["response"] == objective + " excluding peanuts"
+        assert payload["memory_ids"] == [key]
+        assert payload["allergy"] == ["peanuts"]
+        assert payload["split_recommendations"] is True
 
 
 def test_rules_planner_builds_trade_then_support_dag() -> None:
@@ -347,3 +410,45 @@ def test_executor_applies_one_bounded_replan() -> None:
     assert result["plan_revision"] == 2
     assert result["replan_count"] == 1
     assert calls == {"broken": 1, "replacement": 1}
+
+
+def test_replan_retrieves_memory_for_changed_task_objective(monkeypatch) -> None:
+    task = AgentTask(id="recommend", agent="recommend", capability="recommend.run", objective="Find a shop")
+    initial = _plan(task)
+
+    def event_context(self, message, user_id, authorization):
+        return [{"content": f"memory for {message}"}]
+
+    def worker(state):
+        if state["message"] == "Find a shop":
+            raise RuntimeError("search unavailable")
+        return {"response": state["memory_context"]["events"][0]["content"]}
+
+    def replan(plan, results):
+        return _plan(task.model_copy(update={"objective": "Find a package"}), revision=2)
+
+    monkeypatch.setattr(AgentMemoryClient, "load_profile", lambda *args: [])
+    monkeypatch.setattr(LongTermMemoryService, "_event_context", event_context)
+    result = _execute_read_plan(
+        initial, {"recommend.run": CapabilitySpec("recommend", worker)},
+        max_replans=1, replanner=replan, authorization="Bearer token",
+    )
+
+    assert result["execution_status"] == "completed"
+    assert result["response"] == "memory for Find a package"
+
+
+def test_support_task_recalls_history_when_planner_paraphrases_request(monkeypatch) -> None:
+    task = AgentTask(id="recall", agent="support", capability="support.run", objective="回顾已保存的饮食限制")
+    plan = _plan(task).model_copy(update={"goal": "还记得我的忌口吗？"})
+
+    def event_context(self, query, user_id, authorization, *, include_preferences=False):
+        return [{"content": "用户不吃香菜"}] if query == task.objective and include_preferences else []
+
+    monkeypatch.setattr(AgentMemoryClient, "load_profile", lambda *args: [])
+    monkeypatch.setattr(LongTermMemoryService, "_event_context", event_context)
+    result = _execute_read_plan(plan, {"support.run": CapabilitySpec("support", support_agent_node)},
+                                authorization="Bearer token")
+
+    assert result["rag_mode"] == "support_memory"
+    assert "用户不吃香菜" in result["response"]

@@ -1,5 +1,6 @@
 import pytest
 
+from app.agents.recommend_agent import recommend_agent_node
 from app.core.config import Settings
 from app.memory.query_context import build_query_context
 from app.memory.session_memory import SessionTurn
@@ -7,6 +8,44 @@ from app.rag.reranker import RerankResult
 from app.rag.retriever import RagRetriever, RetrievalResult
 from app.recommend.chain import IntentEvidence, RecommendChain, RecommendQueryRewrite, _fallback_rewrite
 from app.search.schemas import SearchDocument, SearchFilters, SearchHit
+
+
+def test_recommend_worker_searches_task_objective_with_current_request_filters(monkeypatch):
+    request = "推荐川菜和粤菜餐厅，人均120元以内"
+
+    class Retriever:
+        def retrieve(self, agent, query, **kwargs):
+            assert query == "推荐粤菜餐厅"
+            assert kwargs["original_query"] == request
+            assert kwargs["filters"].max_avg_price_cents == 12000
+            return RetrievalResult(agent=agent, query=query)
+
+    chain = RecommendChain(Settings(llm_router_enabled=False), retriever=Retriever())
+    monkeypatch.setattr("app.agents.recommend_agent.RecommendChain", lambda: chain)
+    result = recommend_agent_node({
+        "message": "推荐粤菜餐厅",
+        "user_message": request,
+        "split_recommendations": True,
+        "memory_context": {"profile": {"budget": {"max_yuan": 80, "budget_type": "per_person"}}},
+    })
+
+    assert result["query"] == request
+    assert result["rewritten_query"] == "推荐粤菜餐厅"
+
+
+def test_single_recommendation_keeps_named_comparison_targets(monkeypatch):
+    request = "比较老吉士和人和馆"
+
+    class Retriever:
+        def retrieve(self, agent, query, **kwargs):
+            assert "老吉士" in query and "人和馆" in query
+            return RetrievalResult(agent=agent, query=query)
+
+    chain = RecommendChain(Settings(llm_router_enabled=False), retriever=Retriever())
+    monkeypatch.setattr("app.agents.recommend_agent.RecommendChain", lambda: chain)
+    result = recommend_agent_node({"message": "比较两家本帮菜餐厅", "user_message": request})
+
+    assert result["query"] == request
 
 
 def test_generic_budget_discovery_keeps_filters_and_answer_question():

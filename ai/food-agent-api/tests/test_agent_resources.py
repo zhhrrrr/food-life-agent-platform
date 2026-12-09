@@ -24,7 +24,7 @@ def isolated_worker_pools():
 
 
 def execute(executor, task):
-    return executor.execute_wave([task], {}, authorization="", session_history=[], memory_context_by_agent={})[task.id]
+    return executor.execute_wave([task], {}, authorization="", session_history=[], memory_context_by_task={})[task.id]
 
 
 def task(**updates):
@@ -97,7 +97,7 @@ def test_agent_and_nested_tool_have_independent_worker_capacity():
 
     executor = ReadTaskExecutor(registry={"recommend.run": CapabilitySpec("recommend", nested)}, max_parallel_tasks=1)
     assert execute(executor, task(timeout_seconds=2)).payload["response"] == "nested completed"
-    assert executor.execute_wave([], {}, authorization="", session_history=[], memory_context_by_agent={}) == {}
+    assert executor.execute_wave([], {}, authorization="", session_history=[], memory_context_by_task={}) == {}
 
 
 def test_wave_finishes_only_after_worker_capacity_is_released(monkeypatch):

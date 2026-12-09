@@ -6,6 +6,7 @@ from pydantic import Field
 
 from app.core.config import Settings, get_settings
 from app.llm.structured_output import invoke_structured_output_with_fallback
+from app.memory.long_term_memory import requests_history
 from app.memory.query_context import QueryContext, build_query_context
 from app.memory.session_memory import SessionTurn
 from app.rag.chain_models import (
@@ -51,7 +52,8 @@ class SupportChain:
         session_history: list[SessionTurn] | None = None,
         memory_context: dict | None = None,
     ) -> AgentChainResult:
-        if memory_context and any(word in message for word in ("上次", "之前", "历史", "我说过", "还记得")) and not any(word in message for word in ("规则", "政策", "退款", "支付", "库存", "价格", "订单状态")):
+        if (memory_context and (memory_context.get("historical_request") or requests_history(message))
+                and not any(word in message for word in ("规则", "政策", "退款", "支付", "库存", "价格", "订单状态"))):
             events = memory_context.get("events", [])
             return AgentChainResult(response="已保存的历史记录：\n" + "\n".join("- " + e["content"] for e in events)
                                     if events else "没有找到可核实的相关历史记录。",

@@ -176,6 +176,8 @@ class RecommendChain:
         message: str,
         session_history: list[SessionTurn] | None = None,
         memory_context: dict | None = None,
+        *,
+        task_objective: str = "",
     ) -> AgentChainResult:
         query_context = build_query_context(message, session_history, memory_context, self.settings.memory_context_max_chars)
         if query_context.clarification:
@@ -186,7 +188,8 @@ class RecommendChain:
                                if key in {"budget", "dietary_requirements", "party_size", "cuisines", "areas", "scenes"}}
         filters = _search_filters(rewrite)
         focus = _discovery_query(message, rewrite, query_context.profile)
-        search_query = focus or rewrite.search_query
+        task_focus = task_objective.strip() if task_objective != message else ""
+        search_query = task_focus or focus or rewrite.search_query
         retrieval = self.retriever.retrieve(
             "recommend",
             search_query,
@@ -194,7 +197,7 @@ class RecommendChain:
             original_query=rewrite.search_query if query_context.follow_up else query_context.retrieval_query,
             capabilities=list(rewrite.capabilities),
             filters=filters,
-            **({"rerank_query": focus} if focus else {}),
+            rerank_query=task_focus or focus,
         )
 
         if not retrieval.has_hits:
@@ -241,6 +244,7 @@ class RecommendChain:
                 rewrite,
                 evidence.prompt,
                 query_context.history_prompt,
+                task_objective=task_focus,
             ),
             fallback_answer=_template_answer(evidence),
             reference_ids=[hit.id for hit in evidence.hits],
@@ -864,7 +868,10 @@ def _answer_messages(
     rewrite: RecommendQueryRewrite,
     context: str,
     history_prompt: str = "",
+    *,
+    task_objective: str = "",
 ) -> list[tuple[str, str]]:
+    objective_context = f"Recommendation task objective: {task_objective}\n" if task_objective else ""
     return [
         (
             "system",
@@ -884,6 +891,7 @@ def _answer_messages(
                 "Do not create orders, lock stock, or claim unsupported facts. "
                 "Apply current structured dining constraints first. Only state that a package fits "
                 "the group size or dietary requirements when its evidence supports that claim. "
+                "If a task objective is supplied, answer that part of the user question and preserve its applicable constraints. "
                 "Return only valid JSON with answer and used_reference_ids. Use only exact IDs "
                 "from the supplied evidence blocks and cite every factual recommendation. "
                 "The answer should be concise, practical, and include why each option fits."
@@ -893,6 +901,7 @@ def _answer_messages(
             "human",
             (
                 f"User question: {message}\n"
+                f"{objective_context}"
                 f"Rewritten query: {rewrite.search_query}\n"
                 f"Detected capabilities: {', '.join(rewrite.capabilities)}\n"
                 f"Structured recommendation intent: {_intent_summary(rewrite)}\n"

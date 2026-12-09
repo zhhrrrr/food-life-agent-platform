@@ -17,6 +17,10 @@ logger = logging.getLogger("food_agent.memory.long_term")
 HISTORY_MARKERS = ("之前", "上次", "以前", "历史", "我说过", "还记得")
 
 
+def requests_history(message: str) -> bool:
+    return any(marker in message for marker in HISTORY_MARKERS)
+
+
 class MemoryEvent(BaseModel):
     event_id: str
     user_id: int
@@ -150,15 +154,24 @@ class LongTermMemoryService:
         self.embeddings = embeddings or RagEmbeddingService(self.settings)
 
     def context_for(self, agents: Iterable[str], message: str, user_id: str, authorization: str) -> dict[str, dict]:
+        selected = set(agents)
+        profile = self.load_profile(user_id, authorization) if "recommend" in selected else {}
+        return {
+            agent: context for agent in selected
+            if (context := self.context_for_task(agent, message, user_id, authorization, profile=profile,
+                                                 historical_request=requests_history(message)))
+        }
+
+    def context_for_task(self, agent: str, objective: str, user_id: str, authorization: str, *,
+                         profile: dict, historical_request: bool = False) -> dict:
         if not self.settings.long_term_memory_enabled or not user_id or not authorization:
             return {}
-        selected = set(agents)
-        result: dict[str, dict] = {}
-        if "recommend" in selected:
-            result["recommend"] = self._recommend_context(message, int(user_id), authorization)
-        if "support" in selected and any(marker in message for marker in HISTORY_MARKERS):
-            result["support"] = {"events": self._event_context(message, int(user_id), authorization, include_preferences=True)}
-        return {agent: value for agent, value in result.items() if value}
+        if agent == "recommend":
+            return {"profile": profile, "events": self._event_context(objective, int(user_id), authorization)}
+        if agent == "support" and historical_request:
+            return {"historical_request": True,
+                    "events": self._event_context(objective, int(user_id), authorization, include_preferences=True)}
+        return {}
 
     def remember_explicit(self, message: str, user_id: str, authorization: str, turn_id: str) -> None:
         if not self.settings.long_term_memory_enabled or not user_id or not authorization:
@@ -177,7 +190,9 @@ class LongTermMemoryService:
             )
         # Java updates the profile, canonical event and Outbox within one transaction.
 
-    def _recommend_context(self, message: str, user_id: int, authorization: str) -> dict:
+    def load_profile(self, user_id: str, authorization: str) -> dict:
+        if not self.settings.long_term_memory_enabled or not user_id or not authorization:
+            return {}
         profile = {}
         try:
             for item in self.java_client.load_profile(authorization):
@@ -192,7 +207,7 @@ class LongTermMemoryService:
                     profile[key] = value.get("values", [value["value"]] if value.get("value") else [])
         except Exception as exc:  # noqa: BLE001
             logger.warning("long_term_profile_load_failed error=%s", type(exc).__name__)
-        return {"profile": profile, "events": self._event_context(message, user_id, authorization)}
+        return profile
 
     def _event_context(self, message: str, user_id: int, authorization: str, *, include_preferences: bool = False) -> list[dict]:
         from app.rag.fusion import reciprocal_rank_fusion
