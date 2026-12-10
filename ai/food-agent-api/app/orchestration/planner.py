@@ -10,6 +10,7 @@ from app.core.langsmith import redact, trace_inputs
 
 from app.agents.general_agent import simple_general_answer
 from app.core.config import Settings, get_settings
+from app.graph.semantic_router import SemanticRouter
 from app.llm.structured_output import invoke_structured_output
 from app.memory.conversation import reference_intent
 from app.memory.entities import ID_PATTERNS
@@ -32,7 +33,7 @@ from app.orchestration.validator import (
     validate_plan,
     validate_replan,
 )
-from app.trade.intent import TradeIntent, explicit_quantities, parse_intent, quantity_mentioned
+from app.trade.intent import TradeIntent, explicit_quantities, mutation_action, parse_intent, quantity_mentioned
 from app.trade.policy import detect_trade_mutation
 from app.trade.product_intent import parse_product_slots
 
@@ -74,9 +75,14 @@ SUPPORT_MARKERS = (
 )
 TRADE_MARKERS = (
     "库存",
+    "有货吗",
+    "还有货",
+    "有现货",
     "实时价格",
     "当前价格",
     "优惠券",
+    "用券",
+    "领券",
     "拼团",
     "订单号",
     "packageid",
@@ -110,6 +116,10 @@ NEGATED_TRANSACTION = re.compile(
     r"(?:下单|购买|买|支付|付款|取消|退款|开团|参团|执行|操作)"
 )
 READ_REQUEST = re.compile(r"^(?:只|仅|先|请|帮我|麻烦|就|单纯)*\s*(?:查|看|比较|对比|推荐|说明|解释|告诉我)")
+COMPOUND_REQUEST = re.compile(
+    r"先.+再|然后|随后|接着|并且|另外|顺便|并\s*(?:查|核对|说明|解释)|\b(?:then|also|as well as)\b",
+    re.I,
+)
 
 
 class DynamicPlanner:
@@ -127,6 +137,7 @@ class DynamicPlanner:
             }
         )
         self.chat_model = chat_model
+        self.semantic_router = SemanticRouter(self.settings)
 
     @traceable(name="planner.plan", process_inputs=trace_inputs, process_outputs=redact)
     def plan(
@@ -157,12 +168,19 @@ class DynamicPlanner:
                     return plan.model_copy(update={"goal": message})
             return validate_plan(_single_plan(message, "general", 0.4, "negated transaction requires semantic clarification", "rules"))
 
+        if self.settings.semantic_router_enabled:
+            candidate = self._semantic_plan(message, session_history)
+            if candidate is not None:
+                return candidate
+
         if not self.settings.llm_router_enabled:
             return self._validate_or_general(_rules_plan(message, session_history), message)
 
-        messages = _planner_messages(message, session_history, profile)
+        messages = []
         for attempt in range(2):
             try:
+                if attempt == 0:
+                    messages = _planner_messages(message, session_history, profile)
                 draft = invoke_structured_output(
                     settings=self.planner_settings,
                     schema=PlanDraft,
@@ -181,11 +199,39 @@ class DynamicPlanner:
             except Exception as exc:  # noqa: BLE001 - planner boundary must degrade safely
                 logger.warning("dynamic_plan_rejected attempt=%s error=%s detail=%s",
                                attempt + 1, type(exc).__name__, exc)
-                if attempt or not isinstance(exc, ValueError):
+                if attempt or not messages or not isinstance(exc, ValueError):
                     break
                 messages.append(("human", "The preceding draft failed validation: " + str(exc)[:800]
                     + ". Correct the plan for the ORIGINAL user request, following the exact schema and constraints."))
         return self._validate_or_general(_rules_plan(message, session_history), message)
+
+    def _semantic_plan(self, message: str, history: list[SessionTurn]) -> ExecutionPlan | None:
+        if mutation_action(message) or COMPOUND_REQUEST.search(message):
+            return None
+        try:
+            match = self.semantic_router.match(message, history)
+            if match is None or not match.accepted or match.matched_capability in {"order_preview", "transaction_action"}:
+                return None
+            # Similarity predicts one intent. Explicit signals of a different domain
+            # require the planner to preserve all requested steps.
+            domains = set(detect_domain_agents(message))
+            if domains and domains != {match.intent}:
+                return None
+
+            candidate = _single_plan(
+                message, match.intent, match.score, "semantic intent met similarity and margin thresholds", "semantic",
+            )
+            if match.intent == "trade":
+                candidate = _include_trade_workflow(candidate, message)
+            if (len(candidate.tasks) != 1 or candidate.tasks[0].agent != match.intent
+                    or candidate.tasks[0].capability in TRADE_WORKFLOW_CAPABILITIES):
+                return None
+            _validate_grounded_ids(candidate, message, history)
+            return validate_plan(candidate, max_tasks=self.settings.orchestration_max_tasks,
+                                 max_depth=self.settings.orchestration_max_depth)
+        except Exception as exc:  # noqa: BLE001 - routing failures fall through to the planner
+            logger.warning("semantic_plan_rejected error=%s", type(exc).__name__)
+            return None
 
     def replan(
         self,

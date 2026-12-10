@@ -42,6 +42,9 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     if args.revision is not None:
         settings = settings.model_copy(update={"langsmith_revision": args.revision})
+    if args.kind == "planner":
+        # This experiment scores the LLM planner or its rules baseline in isolation.
+        settings = settings.model_copy(update={"semantic_router_enabled": False})
     if args.rules:
         if args.kind != "planner":
             parser.error("--rules applies only to Planner")

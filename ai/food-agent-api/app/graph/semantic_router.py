@@ -22,6 +22,7 @@ class SemanticRouteMatch(BaseModel):
     score: float = Field(ge=0.0, le=1.0)
     margin: float = Field(ge=0.0, le=1.0)
     matched_example: str
+    matched_capability: str
     accepted: bool
 
 
@@ -120,11 +121,11 @@ def score_semantic_route(
     high_threshold: float,
     min_margin: float,
 ) -> SemanticRouteMatch:
-    intent_scores: dict[SemanticIntent, tuple[float, str]] = {}
+    intent_scores: dict[SemanticIntent, tuple[float, RouteExample]] = {}
     for example, score in scored_examples:
         current = intent_scores.get(example.intent)
         if current is None or score > current[0]:
-            intent_scores[example.intent] = (score, example.text)
+            intent_scores[example.intent] = (score, example)
 
     if set(intent_scores) != {"recommend", "trade", "support"}:
         raise ValueError("scored semantic route examples must cover all intents")
@@ -147,7 +148,8 @@ def score_semantic_route(
         intent=best_intent,
         score=normalized_score,
         margin=margin,
-        matched_example=best_example,
+        matched_example=best_example.text,
+        matched_capability=best_example.capability,
         accepted=accepted,
     )
 

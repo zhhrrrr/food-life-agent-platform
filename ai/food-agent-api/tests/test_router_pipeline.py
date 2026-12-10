@@ -1,6 +1,7 @@
 from collections import Counter
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
@@ -19,7 +20,10 @@ from app.llm.embedding_model import (
 )
 from app.main import app
 from app.memory.session_memory import SessionContext, SessionMemoryService, SessionTurn
+from app.orchestration.models import PlanDraft
 from app.orchestration.planner import DynamicPlanner
+from app.orchestration.registry import CapabilitySpec
+from app.orchestration.service import OrchestrationService
 from evaluation.semantic_route_cases import SEMANTIC_ROUTE_EVALUATION_CASES
 
 
@@ -55,31 +59,6 @@ def test_semantic_route_evaluation_set_is_balanced_and_independent() -> None:
     assert len(evaluation_texts) == len(set(evaluation_texts))
     assert route_texts.isdisjoint(evaluation_texts)
     assert sum(bool(case.previous_user) for case in SEMANTIC_ROUTE_EVALUATION_CASES) >= 12
-
-
-def test_business_planning_uses_llm_without_embedding_routing(monkeypatch) -> None:
-    def embedding_must_not_run(*args, **kwargs):
-        raise AssertionError("business planning must not depend on embedding routing")
-
-    monkeypatch.setattr(SemanticRouter, "match", embedding_must_not_run)
-
-    class ChatModel:
-        def with_structured_output(self, schema: object, **kwargs: object) -> object:
-            class Structured:
-                def invoke(self, messages):
-                    return {"tasks": [{"id": "recommend", "agent": "recommend",
-                        "capability": "recommend.run", "objective": messages[-1][1]}],
-                        "confidence": 0.93, "reason": "recommendation"}
-            return Structured()
-
-    plan = DynamicPlanner(
-        settings=Settings(llm_router_enabled=True, semantic_router_enabled=True),
-        chat_model=ChatModel(),
-    ).plan("\u5e2e\u6211\u627e\u4e00\u5bb6\u9002\u5408\u7ea6\u4f1a\u7684\u9910\u5385")
-
-    assert plan.source == "llm"
-    assert plan.confidence == 0.93
-    assert plan.tasks[0].agent == "recommend"
 
 
 def test_zhipu_embedding_options_use_separate_key_and_compatible_url() -> None:
@@ -149,6 +128,124 @@ class FakeEmbeddingModel:
     def embed_query(self, text: str) -> list[float]:
         self.queries.append(text)
         return self.query_vector
+
+
+def test_high_confidence_semantic_route_bypasses_llm_and_uses_session_context(monkeypatch):
+    embeddings = FakeEmbeddingModel([0.0, 1.0, 0.0])
+    monkeypatch.setattr("app.graph.semantic_router.build_embedding_model", lambda settings: embeddings)
+    llm_calls = []
+
+    def llm(**kwargs):
+        llm_calls.append(kwargs)
+        raise RuntimeError("LLM is unavailable")
+
+    monkeypatch.setattr("app.orchestration.planner.invoke_structured_output", llm)
+    planner = DynamicPlanner(Settings(semantic_router_enabled=True, llm_router_enabled=True))
+    history = [SessionTurn(user="查询套餐12的价格", intent="trade")]
+    first = planner.plan("那库存呢", history=history)
+    second = planner.plan("还有优惠券吗", history=history)
+
+    assert first.source == second.source == "semantic"
+    assert first.confidence == 1.0
+    assert [task.capability for task in first.tasks] == ["trade.query"]
+    assert "查询套餐12的价格" in embeddings.queries[0]
+    assert embeddings.document_calls == 1 and llm_calls == []
+
+
+@pytest.mark.parametrize("query_vector", [[1.0, 1.0, 1.0], [1.0, 1.0, 0.0]])
+def test_semantic_threshold_or_margin_miss_routes_to_llm(monkeypatch, query_vector):
+    embeddings = FakeEmbeddingModel(query_vector)
+    monkeypatch.setattr("app.graph.semantic_router.build_embedding_model", lambda settings: embeddings)
+    message = "帮我找一家适合约会的餐厅"
+
+    def llm(*, messages, **kwargs):
+        assert embeddings.queries == [message]
+        assert messages[-1] == ("human", message)
+        return PlanDraft.model_validate({
+            "tasks": [{"id": "recommend", "agent": "recommend", "capability": "recommend.run"}],
+            "confidence": 0.93,
+        })
+
+    monkeypatch.setattr("app.orchestration.planner.invoke_structured_output", llm)
+    plan = DynamicPlanner(Settings(semantic_router_enabled=True, llm_router_enabled=True,
+                                   semantic_router_high_threshold=0.70)).plan(message)
+
+    assert plan.source == "llm" and plan.confidence == 0.93
+
+
+def test_embedding_and_llm_failures_fall_back_to_rules(monkeypatch):
+    calls = []
+
+    def embedding_unavailable(settings):
+        calls.append("semantic")
+        raise ConnectionError("embedding provider unavailable")
+
+    def llm_unavailable(**kwargs):
+        calls.append("llm")
+        raise TimeoutError("LLM provider unavailable")
+
+    monkeypatch.setattr("app.graph.semantic_router.build_embedding_model", embedding_unavailable)
+    monkeypatch.setattr("app.orchestration.planner.invoke_structured_output", llm_unavailable)
+    plan = DynamicPlanner(Settings(semantic_router_enabled=True, llm_router_enabled=True)).plan("推荐一家川菜馆")
+
+    assert calls == ["semantic", "llm"]
+    assert plan.source == "rules" and plan.tasks[0].agent == "recommend"
+
+
+@pytest.mark.parametrize(("message", "trade_objective"), [
+    ("先推荐一个双人套餐，再查库存", "查询候选套餐库存"),
+    ("推荐一个双人套餐，可以用券吗？", "查询候选套餐可用优惠券"),
+    ("推荐双人套餐并查一下还有货吗", "查询候选套餐库存"),
+])
+def test_single_intent_semantic_match_does_not_drop_other_requested_domains(monkeypatch, message, trade_objective):
+    embeddings = FakeEmbeddingModel([1.0, 0.0, 0.0])
+    monkeypatch.setattr("app.graph.semantic_router.build_embedding_model", lambda settings: embeddings)
+
+    def llm(**kwargs):
+        return PlanDraft.model_validate({"tasks": [
+            {"id": "find", "agent": "recommend", "capability": "recommend.run", "objective": "推荐双人套餐"},
+            {"id": "stock", "agent": "trade", "capability": "trade.query",
+             "objective": trade_objective, "depends_on": ["find"]},
+        ]})
+
+    monkeypatch.setattr("app.orchestration.planner.invoke_structured_output", llm)
+    plan = DynamicPlanner(Settings(semantic_router_enabled=True, llm_router_enabled=True)).plan(message)
+
+    assert plan.source == "llm"
+    assert [task.agent for task in plan.tasks] == ["recommend", "trade"]
+    assert plan.tasks[1].depends_on == ["find"]
+
+
+def test_high_semantic_trade_similarity_cannot_turn_purchase_into_read(monkeypatch):
+    embeddings = FakeEmbeddingModel([0.0, 1.0, 0.0])
+    monkeypatch.setattr("app.graph.semantic_router.build_embedding_model", lambda settings: embeddings)
+    plan = DynamicPlanner(Settings(semantic_router_enabled=True, llm_router_enabled=False)).plan(
+        "帮我下单套餐42，数量1")
+
+    assert plan.source == "rules"
+    assert [task.capability for task in plan.tasks] == ["trade.workflow"]
+    assert plan.tasks[0].trade_intent.package_id == 42
+
+
+def test_semantic_match_reaches_dag_with_grounded_trade_parameters(tmp_path, monkeypatch):
+    embeddings = FakeEmbeddingModel([0.0, 1.0, 0.0])
+    monkeypatch.setattr("app.graph.semantic_router.build_embedding_model", lambda settings: embeddings)
+    settings = Settings(semantic_router_enabled=True, orchestration_checkpoint_path=str(tmp_path / "routing.sqlite"))
+
+    def trade_query(state):
+        assert state["trade_intent"]["query_kind"] == "payment"
+        assert state["trade_intent"]["pay_order_no"] == "PAY7"
+        return {"response": "已查询支付状态"}
+
+    service = OrchestrationService(settings, registry={"trade.query": CapabilitySpec("trade", trade_query)})
+    try:
+        result = service.turn(user_id="7", session_id="s", authorization="Bearer token",
+                              request_id="r", message="查询支付单PAY7")
+        assert result["router_source"] == "semantic"
+        assert result["execution_status"] == "completed"
+        assert result["response"] == "已查询支付状态"
+    finally:
+        service.close()
 
 
 def test_semantic_router_scores_margin_uses_memory_and_caches_examples() -> None:

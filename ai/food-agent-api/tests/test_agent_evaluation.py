@@ -206,10 +206,20 @@ def test_evaluators_run_with_the_real_langsmith_experiment_runner():
         client.close(timeout=1)
 
 
-def test_cli_rules_diagnostic_and_gate_exit_codes(tmp_path, capsys):
+def test_cli_rules_diagnostic_and_gate_exit_codes(tmp_path, capsys, monkeypatch):
+    from app.core.config import Settings
     from scripts.evaluate_agent import main
-    case = {"id": "hello", "inputs": {"message": "你好"}, "outputs": {"allowed_sources": ["llm"],
-        "tasks": [{"id": "greeting", "capability": "general.respond", "depends_on": []}]}}
+
+    semantic_calls = []
+
+    def record_semantic_call(self, message, history):
+        semantic_calls.append(message)
+        return None
+
+    monkeypatch.setattr("scripts.evaluate_agent.get_settings", lambda: Settings(semantic_router_enabled=True))
+    monkeypatch.setattr("app.graph.semantic_router.SemanticRouter.match", record_semantic_call)
+    case = {"id": "recommend", "inputs": {"message": "推荐川菜"}, "outputs": {"allowed_sources": ["llm"],
+        "tasks": [{"id": "recommend", "capability": "recommend.run", "depends_on": []}]}}
     path, report_path = tmp_path / "cases.jsonl", tmp_path / "report.json"
     path.write_text(json.dumps(case), encoding="utf-8")
     assert main(["--rules", "--cases", str(path), "--output", str(report_path)]) == 1
@@ -217,6 +227,7 @@ def test_cli_rules_diagnostic_and_gate_exit_codes(tmp_path, capsys):
     assert report["scores"]["strict_success"] == 0
     assert report["metadata"]["rules_baseline"] is True
     assert main(["--rules", "--cases", str(path), "--min-score", "0"]) == 0
+    assert semantic_calls == []
     capsys.readouterr()
 
 
