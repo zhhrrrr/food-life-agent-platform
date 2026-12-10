@@ -3,10 +3,12 @@ from types import SimpleNamespace
 import pytest
 
 from app.core.config import Settings
+from app.mcp.server import MCP_EXPOSED_TOOL_NAMES
 from app.tools.executor import ToolExecutor
 from app.tools.models import ToolCall, ToolContext
 from app.tools.trade_tools import build_trade_tool_registry
-from app.trade.gateway_client import GatewayQueryResult
+from app.trade.actions import TradeActionClient, build_action_registry
+from app.trade.gateway_client import GatewayQueryResult, TradeGatewayClient
 from app.trade.tool_selector import build_read_scope, select_trade_tool_calls
 
 
@@ -29,6 +31,18 @@ class FakeGateway:
             status="success",
             data={"orders": []},
         )
+
+
+def test_trade_workflow_registries_keep_internal_queries_and_confirmed_writes():
+    settings = Settings()
+    reads = build_trade_tool_registry(TradeGatewayClient(settings))
+    writes = build_action_registry(TradeActionClient(settings))
+    internal = {spec.name for spec in reads.select(risk="read")} - MCP_EXPOSED_TOOL_NAMES
+    assert internal == {"trade_preview_normal_order", "trade_get_seckill_request", "trade_get_payment"}
+    assert all(reads.get(name).requires_authorization for name in internal)
+    assert len(reads.select()) + len(writes.select()) == 28
+    assert len(writes.select(risk="write")) == 10
+    assert all(spec.requires_authorization and spec.name not in MCP_EXPOSED_TOOL_NAMES for spec in writes.select())
 
 
 def test_tool_executor_validates_arguments_before_gateway_call() -> None:

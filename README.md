@@ -51,6 +51,10 @@ npm run dev
 
 恢复旧索引维护时，将此变量设为 `true` 并重启 Agent。可通过 `POST /api/agent/indexes/rebuild` 从 Java 导出重建 `activities` 和 `coupons`，补齐停用期间的变更。此开关仅控制索引维护。若需恢复旧版推荐对这些索引的查询，需要同时回退 Agent 版本。
 
+## MCP 工具
+
+通过 `MCP_ENABLED=true` 启用 Streamable HTTP MCP 接口。15 个目录和交易查询工具对通过身份验证的 MCP 客户端开放。交易预览、支付和秒杀恢复查询，以及所有交易写操作，由内部工作流执行。部署参数、工具清单及 Java 接口映射见 [Tool 与 MCP 架构](docs/mcp-tools.md)。
+
 ## 验证
 
 安装网页端和 Agent 依赖后，在仓库根目录运行架构检查、Java 测试、前端构建与测试、Python 测试。

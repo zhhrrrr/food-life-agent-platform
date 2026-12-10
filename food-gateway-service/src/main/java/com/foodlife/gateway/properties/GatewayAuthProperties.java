@@ -26,9 +26,10 @@ public class GatewayAuthProperties {
             "/api/user/logout",
             "/api/shop-category/**",
             "/api/shop/**",
-            "/api/package/*",
+            "/api/package/{id:[0-9]+}",
             "/api/package/of/shop",
-            "/api/package/trade-snapshot/*",
+            "/api/package/trade-snapshot/{id:[0-9]+}",
+            "/api/package/trade-snapshots",
             "/api/trade/pay/callback/**"
     ));
 

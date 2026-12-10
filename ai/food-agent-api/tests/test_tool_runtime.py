@@ -7,6 +7,7 @@ import pytest
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import Settings
+from app.mcp.server import McpTradeAdapter
 from app.tools.budget import ToolBudget
 from app.tools.executor import ToolExecutor
 from app.tools.models import ToolCall, ToolContext, ToolSpec
@@ -55,6 +56,26 @@ def test_network_retries_are_bounded_and_then_succeed(pool):
         [ToolCall(name="lookup", arguments={"value": 7})], scope("lookup"))[0]
     assert result.succeeded and result.result == {"value": 7}
     assert result.attempts == 3 and calls == [7, 7, 7]
+
+
+def test_mcp_reads_share_local_attempt_budget_and_start_new_budget_next_call(pool, monkeypatch):
+    requests = []
+
+    def get(url, **kwargs):
+        requests.append(kwargs)
+        return httpx.Response(503)
+
+    monkeypatch.setattr("app.trade.gateway_client.httpx.get", get)
+    config = settings(mcp_internal_token="mcp-test", tool_max_invocations=2)
+    adapter = McpTradeAdapter(config)
+    adapter.executor = ToolExecutor(adapter.registry, max_calls=1, settings=config, pool=pool)
+    headers = {"x-mcp-internal-token": "mcp-test", "authorization": "Bearer test-user"}
+
+    for expected_calls in (2, 4):
+        with pytest.raises(ValueError, match="budget_exceeded"):
+            adapter.execute("trade_list_seckill_activities", {}, headers)
+        assert len(requests) == expected_calls
+    assert all(0 < item["timeout"] <= config.tool_timeout_seconds + 1e-9 for item in requests)
 
 
 def test_cancelled_before_start_releases_capacity_and_operation_guard(monkeypatch):

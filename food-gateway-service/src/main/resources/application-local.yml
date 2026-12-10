@@ -448,12 +448,13 @@ food:
         - /api/shop/**
 
         # 套餐公开查询
-        - /api/package/*
+        - '/api/package/{id:[0-9]+}'
 
         - /api/package/of/shop
 
         # 套餐交易快照接口
-        - /api/package/trade-snapshot/*
+        - '/api/package/trade-snapshot/{id:[0-9]+}'
+        - /api/package/trade-snapshots
 
         # 支付平台回调不能要求普通用户登录
         - /api/trade/pay/callback/**

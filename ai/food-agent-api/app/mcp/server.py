@@ -1,28 +1,57 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import Mapping
-from typing import Any, Literal
+from collections.abc import Callable, Mapping
+from inspect import Parameter, Signature
+from typing import Any
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp_types import ToolAnnotations
+from mcp_types import CallToolResult, InputRequiredResult, Tool as MCPTool, ToolAnnotations
+from pydantic import ValidationError
+from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.config import Settings
-from app.tools.executor import ToolExecutor
-from app.tools.models import ToolCall, ToolContext
 from app.tools.budget import tool_budgeted
+from app.tools.executor import ToolExecutor
+from app.tools.models import ToolCall, ToolContext, ToolSpec
 from app.tools.trade_tools import build_trade_tool_registry
 from app.trade.gateway_client import GatewayQueryResult, TradeGatewayClient
 
 INTERNAL_TOKEN_HEADER = "x-mcp-internal-token"
+MCP_EXPOSED_TOOL_NAMES = frozenset({
+    "trade_get_package_snapshot",
+    "trade_get_package_snapshots",
+    "trade_list_coupon_templates",
+    "trade_list_my_coupons",
+    "trade_list_group_buy_teams",
+    "trade_get_group_buy_team",
+    "trade_list_my_group_buy_orders",
+    "trade_get_order",
+    "trade_list_my_orders",
+    "trade_get_shop_homepage",
+    "trade_list_favorite_shops",
+    "trade_get_my_order_review",
+    "trade_get_group_buy_activity",
+    "trade_list_seckill_activities",
+    "trade_get_seckill_activity",
+})
+MCP_SCOPE_ERROR = "tool rejected: outside MCP read scope"
 READ_ONLY_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True,
     destructiveHint=False,
     idempotentHint=True,
     openWorldHint=False,
 )
+
+
+def _has_internal_token(headers: Mapping[str, str], expected: str) -> bool:
+    supplied = headers.get(INTERNAL_TOKEN_HEADER, "")
+    return bool(expected.strip()) and hmac.compare_digest(supplied.encode(), expected.encode())
 
 
 class McpTradeAdapter:
@@ -39,6 +68,12 @@ class McpTradeAdapter:
         )
         self.executor = ToolExecutor(self.registry, max_calls=1, settings=settings)
 
+    def exposed_spec(self, name: str) -> ToolSpec | None:
+        spec = self.registry.get(name)
+        if name in MCP_EXPOSED_TOOL_NAMES and spec is not None and spec.risk == "read":
+            return spec
+        return None
+
     @tool_budgeted
     def execute(
         self,
@@ -49,14 +84,17 @@ class McpTradeAdapter:
         normalized_headers = {
             str(key).lower(): str(value) for key, value in (headers or {}).items()
         }
-        supplied_token = normalized_headers.get(INTERNAL_TOKEN_HEADER, "")
-        if not hmac.compare_digest(supplied_token, self.settings.mcp_internal_token):
+        if not _has_internal_token(normalized_headers, self.settings.mcp_internal_token):
             raise PermissionError("invalid MCP internal token")
+        if self.exposed_spec(name) is None:
+            raise ValueError(MCP_SCOPE_ERROR)
 
         executions = self.executor.execute(
             [ToolCall(name=name, arguments=arguments)],
-            ToolContext(authorization=normalized_headers.get("authorization", ""),
-                allowed_tool_names=frozenset(spec.name for spec in self.registry.select(risk="read"))),
+            ToolContext(
+                authorization=normalized_headers.get("authorization", ""),
+                allowed_tool_names=MCP_EXPOSED_TOOL_NAMES,
+            ),
         )
         execution = executions[0]
         if not execution.succeeded:
@@ -66,105 +104,66 @@ class McpTradeAdapter:
         return execution.result.model_dump(mode="json")
 
 
+class McpTradeServer(MCPServer):
+    def __init__(self, adapter: McpTradeAdapter) -> None:
+        self.adapter = adapter
+        super().__init__(
+            name="food-life-trade-tools",
+            description="Authenticated read-only tools for Food Life trade facts.",
+            version=adapter.settings.app_version,
+        )
+
+    async def list_tools(self) -> list[MCPTool]:
+        exposed = []
+        for tool in await super().list_tools():
+            spec = self.adapter.exposed_spec(tool.name)
+            if spec is not None:
+                exposed.append(tool.model_copy(update={"input_schema": spec.args_schema.model_json_schema()}))
+        return exposed
+
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any], context: Context | None = None,
+    ) -> CallToolResult | InputRequiredResult:
+        spec = self.adapter.exposed_spec(name)
+        if spec is None:
+            raise ToolError(MCP_SCOPE_ERROR)
+        # Validate the wire values before the SDK normalizes types or drops unknown keys.
+        try:
+            spec.args_schema.model_validate(arguments)
+        except ValidationError:
+            raise ToolError("tool rejected: invalid_arguments") from None
+        return await super().call_tool(name, arguments, context)
+
+
+def _wrap_tool(adapter: McpTradeAdapter, spec: ToolSpec) -> Callable[..., dict[str, Any]]:
+    def invoke(*, ctx: Context, **arguments: Any) -> dict[str, Any]:
+        return adapter.execute(spec.name, arguments, ctx.headers)
+
+    # add_tool derives its wrapper metadata from the same typed fields and defaults.
+    parameters = [Parameter("ctx", Parameter.KEYWORD_ONLY, annotation=Context)]
+    for name, field in spec.args_schema.model_fields.items():
+        parameters.append(Parameter(
+            name, Parameter.KEYWORD_ONLY, annotation=field.rebuild_annotation(),
+            default=Parameter.empty if field.is_required() else field.default,
+        ))
+    invoke.__name__ = spec.name
+    invoke.__doc__ = spec.description
+    setattr(invoke, "__signature__", Signature(parameters, return_annotation=dict[str, Any]))
+    return invoke
+
+
 def create_mcp_server(
     settings: Settings,
     gateway_client: TradeGatewayClient | None = None,
 ) -> MCPServer:
     adapter = McpTradeAdapter(settings, gateway_client)
-    server = MCPServer(
-        name="food-life-trade-tools",
-        description="Authenticated read-only tools for Food Life trade facts.",
-        version=settings.app_version,
-    )
-
-    def execute(name: str, arguments: dict[str, object], ctx: Context) -> dict[str, Any]:
-        return adapter.execute(name, arguments, ctx.headers)
-
-    def get_package_snapshot(ctx: Context, package_id: int) -> dict[str, Any]:
-        """Get current price, stock, status and package/shop sales for one package."""
-        return execute(
-            "trade_get_package_snapshot",
-            {"package_id": package_id},
-            ctx,
-        )
-
-    def get_package_snapshots(ctx: Context, package_ids: list[int]) -> dict[str, Any]:
-        """Batch-read current trading facts for 1 to 50 candidate package IDs."""
-        return execute("trade_get_package_snapshots", {"package_ids": package_ids}, ctx)
-
-    def list_coupon_templates(ctx: Context, limit: int = 10) -> dict[str, Any]:
-        """List coupon templates available to the signed-in user."""
-        return execute("trade_list_coupon_templates", {"limit": limit}, ctx)
-
-    def list_my_coupons(
-        ctx: Context,
-        coupon_status: Literal["UNUSED", "USED", "EXPIRED"] = "UNUSED",
-        limit: int = 10,
-    ) -> dict[str, Any]:
-        """List coupons owned by the signed-in user."""
-        return execute(
-            "trade_list_my_coupons",
-            {"coupon_status": coupon_status, "limit": limit},
-            ctx,
-        )
-
-    def list_group_buy_teams(
-        ctx: Context,
-        package_id: int,
-        limit: int = 10,
-    ) -> dict[str, Any]:
-        """List active group-buy teams for one package."""
-        return execute(
-            "trade_list_group_buy_teams",
-            {"package_id": package_id, "limit": limit},
-            ctx,
-        )
-
-    def get_group_buy_team(
-        ctx: Context,
-        team_id: str,
-    ) -> dict[str, Any]:
-        """Get one group-buy team by ID."""
-        return execute("trade_get_group_buy_team", {"team_id": team_id}, ctx)
-
-    def list_my_group_buy_orders(
-        ctx: Context,
-        page_size: int = 10,
-    ) -> dict[str, Any]:
-        """List group-buy orders owned by the signed-in user."""
-        return execute(
-            "trade_list_my_group_buy_orders",
-            {"page_size": page_size},
-            ctx,
-        )
-
-    def get_order(
-        ctx: Context,
-        order_id: int,
-    ) -> dict[str, Any]:
-        """Get current details for one order owned by the signed-in user."""
-        return execute("trade_get_order", {"order_id": order_id}, ctx)
-
-    def list_my_orders(
-        ctx: Context,
-        page_size: int = 10,
-    ) -> dict[str, Any]:
-        """List recent orders owned by the signed-in user."""
-        return execute("trade_list_my_orders", {"page_size": page_size}, ctx)
-
-    for name, function in (
-        ("trade_get_package_snapshot", get_package_snapshot),
-        ("trade_get_package_snapshots", get_package_snapshots),
-        ("trade_list_coupon_templates", list_coupon_templates),
-        ("trade_list_my_coupons", list_my_coupons),
-        ("trade_list_group_buy_teams", list_group_buy_teams),
-        ("trade_get_group_buy_team", get_group_buy_team),
-        ("trade_list_my_group_buy_orders", list_my_group_buy_orders),
-        ("trade_get_order", get_order),
-        ("trade_list_my_orders", list_my_orders),
-    ):
+    server = McpTradeServer(adapter)
+    for name in sorted(MCP_EXPOSED_TOOL_NAMES):
+        spec = adapter.exposed_spec(name)
+        if spec is None:
+            raise ValueError(f"MCP exposure requires a registered read tool: {name}")
         server.add_tool(
-            function,
+            _wrap_tool(adapter, spec),
             name=name,
             annotations=READ_ONLY_ANNOTATIONS,
             structured_output=True,
@@ -172,16 +171,31 @@ def create_mcp_server(
     return server
 
 
-def build_mcp_asgi_app(server: MCPServer, settings: Settings) -> Any:
+class McpInternalTokenMiddleware:
+    def __init__(self, app: ASGIApp, token: str) -> None:
+        self.app = app
+        self.token = token
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and not _has_internal_token(Headers(scope=scope), self.token):
+            response = JSONResponse({"detail": "invalid MCP internal token"}, status_code=401)
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+def build_mcp_asgi_app(server: MCPServer, settings: Settings) -> ASGIApp:
     security = None
     if settings.mcp_allowed_hosts or settings.mcp_allowed_origins:
         security = TransportSecuritySettings(
             allowed_hosts=settings.mcp_allowed_hosts,
             allowed_origins=settings.mcp_allowed_origins,
         )
-    return server.streamable_http_app(
+    app = server.streamable_http_app(
         streamable_http_path="/",
         json_response=True,
         stateless_http=True,
         transport_security=security,
     )
+    app.add_middleware(McpInternalTokenMiddleware, token=settings.mcp_internal_token)
+    return app

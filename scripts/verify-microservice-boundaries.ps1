@@ -123,9 +123,10 @@ Assert-Contains `
     -Message "internal PackageInternalController must expose stock mutation and stock audit APIs"
 
 $precisePackageAllowList = @(
-    '/api/package/*',
+    '/api/package/{id:[0-9]+}',
     '/api/package/of/shop',
-    '/api/package/trade-snapshot/*'
+    '/api/package/trade-snapshot/{id:[0-9]+}',
+    '/api/package/trade-snapshots'
 )
 
 Assert-Contains `
