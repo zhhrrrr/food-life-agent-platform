@@ -207,3 +207,90 @@ def test_tool_observer_reports_actual_attempts_without_arguments_or_ids():
     assert evidence == [{"name": "trade_get_package_snapshots", "status": "success", "attempts": 2,
                          "duration_ms": 17.5, "used_fallback": True, "error_code": ""}]
     assert "123456" not in str(evidence)
+
+
+def test_scoped_retrieval_observer_keeps_counts_without_candidate_ids():
+    from app.rag.retriever import RetrievalResult
+
+    class ScopedRetriever:
+        def retrieve_scoped(self, agent, query, *, package_ids):
+            assert (agent, query, package_ids) == ("recommend", "dinner", [123456])
+            return RetrievalResult(
+                agent=agent, query=query, mode="hybrid_rrf",
+                candidate_counts={"bm25": 4, "vector": 5, "fused": 6},
+            )
+
+    evidence = {"completed": False, "calls": 0}
+    result = module()._ObservedRetriever(ScopedRetriever(), evidence).retrieve_scoped(
+        "recommend", "dinner", package_ids=[123456],
+    )
+    assert result.mode == "hybrid_rrf"
+    assert evidence == {
+        "completed": True, "calls": 1, "mode": "hybrid_rrf", "hit_count": 0,
+        "candidate_counts": {"bm25": 4, "vector": 5, "fused": 6}, "scoped": True,
+    }
+
+
+def test_scoped_retrieval_failure_is_not_observed_as_complete():
+    class UnavailableRetriever:
+        def retrieve_scoped(self, agent, query, *, shop_ids):
+            raise RuntimeError("provider unavailable")
+
+    evidence = {"completed": False, "calls": 0}
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        module()._ObservedRetriever(UnavailableRetriever(), evidence).retrieve_scoped(
+            "recommend", "dinner", shop_ids=[1],
+        )
+    assert evidence == {"completed": False, "calls": 1, "scoped": True}
+
+
+def test_structured_evidence_exports_page_totals_without_candidate_ids():
+    observation = observed()
+    observation["result"]["query_mode"] = "hybrid"
+    observation["result"]["structured_page"] = {
+        "entity": "package", "sort": "relevance", "total": 75, "page": 1, "page_size": 5,
+        "ids": [123456],
+    }
+    observation["result"]["facts"] = [{
+        "id": "anything", "source": "java_gateway_api",
+        "data": {"factSource": "business_api", "factStatus": "success"},
+    }]
+    evidence = module()._safe_evidence(refund_case(), observation, Settings())
+
+    assert evidence["query_mode"] == "hybrid"
+    assert evidence["structured_page"] == {
+        "entity": "package", "sort": "relevance", "total": 75, "page": 1, "page_size": 5,
+    }
+    assert evidence["business_facts_verified"] == 1
+    assert "123456" not in str(evidence)
+
+
+def test_answer_observer_covers_the_sql_scoped_recommendation_path(monkeypatch):
+    from app.search.schemas import SearchHit
+    from app.search.search_service import SearchService
+    from app.trade.gateway_client import GatewayQueryResult, TradeGatewayClient
+
+    provider_hit = SearchHit(
+        id="shop-17", title="Cantonese Cafe", content="A group dinner venue",
+        source="food_shop_index", metadata={"shopId": 17, "avgPrice": 15000}, score=1.5,
+    )
+    latest = provider_hit.model_copy(update={"metadata": {"shopId": 17, "avgPrice": 6800}})
+
+    def discover(self, params):
+        data = {"total": 1, "ids": [17]} if params.get("idsOnly") else {
+            "total": 1, "items": [latest.model_dump()],
+        }
+        return GatewayQueryResult(capability="discovery", status="success", data=data)
+
+    monkeypatch.setattr(TradeGatewayClient, "get_discovery", discover)
+    monkeypatch.setattr(SearchService, "search_many", lambda *args, **kwargs: [provider_hit])
+    monkeypatch.setattr("app.llm.chat_model.build_chat_model", lambda settings: object())
+    case = next(case for case in module().load_cases() if case["id"] == "answer-current-budget")
+    observation = module()._execute_chain(case["inputs"], Settings(llm_router_enabled=False))
+
+    assert observation["retrieval"]["completed"] is True
+    assert observation["retrieval"]["scoped"] is True
+    assert observation["result"]["query_mode"] == "hybrid"
+    assert observation["result"]["context"][0]["metadata"]["avgPrice"] == "68.00 CNY"
+    assert [item["name"] for item in observation["tools"]] == ["recommend_discover_business"] * 2
+    assert module()._safe_evidence(case, observation, Settings())["business_facts_verified"] == 1

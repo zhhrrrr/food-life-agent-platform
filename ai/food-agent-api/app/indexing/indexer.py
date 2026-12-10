@@ -7,11 +7,11 @@ from app.core.config import Settings, get_settings
 from app.indexing.java_export_client import JavaSearchExportClient
 from app.indexing.rule_document_source import list_rule_documents
 from app.rag.embedding import RagEmbeddingService
-from app.search.index_names import SEARCH_SCOPES, index_name_for_scope
+from app.search.index_names import LEGACY_PROMOTION_SEARCH_SCOPES, SEARCH_SCOPES, index_name_for_scope
 from app.search.schemas import SearchDocument
 from app.search.search_service import SearchService
 from app.vector.collection_names import collection_alias_for_scope
-from app.vector.milvus_service import MilvusVectorService
+from app.vector.milvus_service import MilvusVectorService, VectorDocumentState
 
 logger = logging.getLogger("food_agent.indexing")
 
@@ -169,18 +169,31 @@ class SearchIndexer:
                         )
                     )
                     continue
+            except Exception:
+                self.search_service.discard_index(physical_index)
+                self._discard_vector_collection(physical_collection)
+                raise
+
+            previous_collection = None
+            try:
                 previous_collection = self._promote_vector_collection(
                     collection_alias,
                     physical_collection,
                 )
-                try:
-                    self.search_service.promote_index(alias, physical_index)
-                except Exception:
-                    self._rollback_vector_alias(collection_alias, previous_collection)
-                    raise
+                self.search_service.promote_index(alias, physical_index)
             except Exception:
-                self.search_service.discard_index(physical_index)
-                self._discard_vector_collection(physical_collection)
+                # A timed-out update can still take effect after the caller stops waiting.
+                logger.exception(
+                    "search_rebuild_alias_repair_required scope=%s "
+                    "es_alias=%s retained_index=%s milvus_alias=%s retained_collection=%s "
+                    "previous_collection=%s",
+                    scope,
+                    alias,
+                    physical_index,
+                    collection_alias,
+                    physical_collection,
+                    previous_collection,
+                )
                 raise
             try:
                 self.search_service.cleanup_old_indices(
@@ -280,7 +293,7 @@ class SearchIndexer:
                 failed=0 if deleted else 1,
             )
 
-        indexed = self._index_document(scope, index, document)
+        indexed = self._index_document(scope, index, document, self._vector_state(scope, document))
         return IndexScopeResult(
             scope=scope,
             index=index,
@@ -289,15 +302,23 @@ class SearchIndexer:
             failed=0 if indexed else 1,
         )
 
-    @staticmethod
-    def _normalize_scopes(scopes: list[str] | None) -> list[str]:
+    def _normalize_scopes(self, scopes: list[str] | None) -> list[str]:
+        enabled_scopes = [
+            scope for scope in SEARCH_SCOPES
+            if self.settings.legacy_promotion_indexes_enabled or scope not in LEGACY_PROMOTION_SEARCH_SCOPES
+        ]
         if not scopes:
-            return list(SEARCH_SCOPES)
+            return enabled_scopes
 
         unknown_scopes = [scope for scope in scopes if scope not in SEARCH_SCOPES]
         if unknown_scopes:
             raise ValueError(f"unsupported search scopes: {', '.join(unknown_scopes)}")
 
+        disabled_scopes = [scope for scope in scopes if scope not in enabled_scopes]
+        if disabled_scopes:
+            raise ValueError(
+                f"Enable LEGACY_PROMOTION_INDEXES_ENABLED to maintain {', '.join(disabled_scopes)} search scopes"
+            )
         return list(dict.fromkeys(scopes))
 
     def _reconcile_scope(
@@ -325,15 +346,15 @@ class SearchIndexer:
                 expected_ids.add(document.id)
                 result.checked += 1
                 existing = self.search_service.get_document(index=index, document_id=document.id)
-                vector_matches = self._vector_document_matches(scope, document)
+                vector_state = self._vector_state(scope, document)
                 if (
                     existing is not None
                     and self._document_equal(existing, document)
-                    and vector_matches
+                    and vector_state.matches
                 ):
                     result.unchanged += 1
                     continue
-                if self._index_document(scope, index, document):
+                if self._index_document(scope, index, document, vector_state):
                     result.upserted += 1
                 else:
                     result.failed += 1
@@ -451,10 +472,6 @@ class SearchIndexer:
             raise RuntimeError("Milvus rebuild collection is unavailable")
         return self.vector_service.promote_collection(alias, collection)
 
-    def _rollback_vector_alias(self, alias: str, previous: str | None) -> None:
-        if self.vector_service is not None:
-            self.vector_service.rollback_alias(alias, previous)
-
     def _discard_vector_collection(self, collection: str | None) -> None:
         if self.vector_service is not None and collection is not None:
             self.vector_service.discard_collection(collection)
@@ -464,15 +481,18 @@ class SearchIndexer:
         scope: str,
         index: str,
         document: SearchDocument,
+        vector_state: VectorDocumentState,
     ) -> bool:
-        if self.vector_service is not None:
-            if self.embedding_service is None:
-                return False
-            try:
-                vector = self.embedding_service.embed_documents([document])[0]
-            except Exception:
-                logger.exception("document_embedding_failed scope=%s id=%s", scope, document.id)
-                return False
+        vector = vector_state.reusable_vector
+        if self.vector_service is not None and (not vector_state.matches or vector is None):
+            if vector is None:
+                if self.embedding_service is None:
+                    return False
+                try:
+                    vector = self.embedding_service.embed_documents([document])[0]
+                except Exception:
+                    logger.exception("document_embedding_failed scope=%s id=%s", scope, document.id)
+                    return False
             if not self.vector_service.upsert_document(
                 collection_alias_for_scope(self.settings, scope),
                 document,
@@ -489,10 +509,10 @@ class SearchIndexer:
             return False
         return self.search_service.delete_document(index=index, document_id=document_id)
 
-    def _vector_document_matches(self, scope: str, document: SearchDocument) -> bool:
+    def _vector_state(self, scope: str, document: SearchDocument) -> VectorDocumentState:
         if self.vector_service is None:
-            return True
-        return self.vector_service.document_matches(
+            return VectorDocumentState(matches=True)
+        return self.vector_service.document_state(
             collection_alias_for_scope(self.settings, scope),
             document,
         )

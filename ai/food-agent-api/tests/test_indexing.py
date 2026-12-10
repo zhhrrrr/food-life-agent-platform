@@ -1,6 +1,9 @@
-from app.core.config import Settings
+import pytest
+
+from app.core.config import Settings, get_settings
 from app.indexing.indexer import SearchIndexer
 from app.search.schemas import SearchDocument
+from app.vector.milvus_service import MilvusVectorService, VectorDocumentState
 
 
 class FakeExportClient:
@@ -59,6 +62,7 @@ class FakeSearchService:
         self.discarded: list[str] = []
         self.cleaned: list[tuple[str, str, int]] = []
         self.bulk_failure = False
+        self.single_failure = False
 
     def create_rebuild_index(self, alias: str, scope: str) -> str:
         physical_index = f"{alias}_v1"
@@ -93,6 +97,8 @@ class FakeSearchService:
 
     def index_document(self, index: str, document: SearchDocument) -> bool:
         self.single_calls.append((index, document.id))
+        if self.single_failure:
+            return False
         self.documents.setdefault(index, {})[document.id] = document
         return True
 
@@ -129,6 +135,7 @@ class FakeVectorService:
         self.cleaned: list[tuple[str, str, int]] = []
         self.upserts: list[tuple[str, str]] = []
         self.deletes: list[tuple[str, str]] = []
+        self.rollbacks: list[tuple[str, str | None]] = []
 
     def create_rebuild_collection(self, alias: str) -> str:
         collection = f"{alias}_v1"
@@ -153,7 +160,7 @@ class FakeVectorService:
         self.documents[alias] = set(self.documents.get(collection, set()))
 
     def rollback_alias(self, alias: str, previous: str | None) -> None:
-        return None
+        self.rollbacks.append((alias, previous))
 
     def discard_collection(self, collection: str) -> None:
         self.discarded.append(collection)
@@ -177,15 +184,15 @@ class FakeVectorService:
         self.documents.setdefault(collection, set()).discard(document_id)
         return True
 
-    def document_matches(self, collection: str, document: SearchDocument) -> bool:
-        return document.id in self.matching_ids
+    def document_state(self, collection: str, document: SearchDocument) -> VectorDocumentState:
+        return VectorDocumentState(matches=document.id in self.matching_ids)
 
     def list_document_ids(self, collection: str, batch_size: int = 1000) -> set[str]:
         return set(self.documents.get(collection, set()))
 
 
 def test_indexer_rebuilds_selected_scopes() -> None:
-    settings = Settings()
+    settings = Settings(legacy_promotion_indexes_enabled=True)
     export_client = FakeExportClient()
     search_service = FakeSearchService()
     indexer = SearchIndexer(
@@ -214,6 +221,56 @@ def test_indexer_rebuilds_selected_scopes() -> None:
     ]
 
 
+@pytest.mark.parametrize("operation", ["rebuild", "reconcile"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_default_index_maintenance_scopes(operation: str, enabled: bool) -> None:
+    export = FakeExportClient()
+    search = FakeSearchService()
+    indexer = SearchIndexer(
+        export_client=export,
+        search_service=search,
+        settings=Settings(legacy_promotion_indexes_enabled=enabled),
+    )
+
+    result = getattr(indexer, operation)()
+
+    expected = ["shops", "packages", "reviews"]
+    if enabled:
+        expected.extend(["activities", "coupons"])
+    assert [scope for scope, _, _ in export.calls] == expected
+    assert [scope.scope for scope in result.scopes] == [*expected, "rules"]
+
+
+@pytest.mark.parametrize("operation", ["rebuild", "reconcile"])
+def test_explicit_retired_scope_fails_before_any_index_writes(operation: str) -> None:
+    export = FakeExportClient()
+    search = FakeSearchService()
+    indexer = SearchIndexer(export_client=export, search_service=search, settings=Settings())
+
+    with pytest.raises(ValueError, match="LEGACY_PROMOTION_INDEXES_ENABLED"):
+        getattr(indexer, operation)(["shops", "coupons"])
+
+    assert export.calls == []
+    assert search.created == []
+    assert search.single_calls == []
+    assert search.delete_calls == []
+
+
+def test_explicit_legacy_delete_requires_indexing_opt_in() -> None:
+    search = FakeSearchService()
+    indexer = SearchIndexer(export_client=FakeExportClient(), search_service=search, settings=Settings())
+
+    with pytest.raises(ValueError, match="LEGACY_PROMOTION_INDEXES_ENABLED"):
+        indexer.sync_document("activities", 1, entity_type="GROUP_BUY", action="DELETE")
+
+    assert search.delete_calls == []
+
+
+def test_legacy_promotion_indexing_env_setting_enables_maintenance(monkeypatch) -> None:
+    monkeypatch.setenv("LEGACY_PROMOTION_INDEXES_ENABLED", "true")
+    assert get_settings.__wrapped__().legacy_promotion_indexes_enabled is True
+
+
 def test_indexer_rebuilds_elasticsearch_and_milvus_before_promoting() -> None:
     vector_service = FakeVectorService()
     indexer = SearchIndexer(
@@ -230,6 +287,44 @@ def test_indexer_rebuilds_elasticsearch_and_milvus_before_promoting() -> None:
     assert vector_service.created == [("food_shop_vectors", "food_shop_vectors_v1")]
     assert vector_service.promoted == [("food_shop_vectors", "food_shop_vectors_v1")]
     assert vector_service.cleaned == [("food_shop_vectors", "food_shop_vectors_v1", 2)]
+
+
+@pytest.mark.parametrize("timed_out_backend", ["elasticsearch", "milvus"])
+def test_indexer_retains_both_targets_after_promotion_times_out(timed_out_backend, caplog) -> None:
+    class SearchService(FakeSearchService):
+        def promote_index(self, alias: str, physical_index: str) -> None:
+            super().promote_index(alias, physical_index)
+            if timed_out_backend == "elasticsearch":
+                raise TimeoutError("alias changed before response timed out")
+
+    class VectorService(FakeVectorService):
+        def promote_collection(self, alias: str, collection: str) -> str:
+            super().promote_collection(alias, collection)
+            if timed_out_backend == "milvus":
+                raise TimeoutError("alias changed before response timed out")
+            return "food_shop_vectors_v0"
+
+    search = SearchService()
+    vector = VectorService()
+    indexer = SearchIndexer(
+        export_client=FakeExportClient(),
+        search_service=search,
+        vector_service=vector,
+        embedding_service=FakeEmbeddingService(),
+        settings=Settings(milvus_enabled=True, rag_embedding_dimensions=3),
+    )
+
+    with pytest.raises(TimeoutError, match="alias changed"):
+        indexer.rebuild(["shops"])
+
+    assert search.discarded == []
+    assert vector.discarded == []
+    assert search.cleaned == []
+    assert vector.cleaned == []
+    assert vector.rollbacks == []
+    assert "search_rebuild_alias_repair_required" in caplog.text
+    assert "food_shop_index_v1" in caplog.text
+    assert "food_shop_vectors_v1" in caplog.text
 
 
 def test_indexer_streams_vector_rebuild_in_bounded_batches() -> None:
@@ -281,10 +376,13 @@ def test_indexer_rejects_unknown_scope() -> None:
 def test_indexer_does_not_switch_alias_when_bulk_validation_fails() -> None:
     search_service = FakeSearchService()
     search_service.bulk_failure = True
+    vector_service = FakeVectorService()
     indexer = SearchIndexer(
         export_client=FakeExportClient(),
         search_service=search_service,
-        settings=Settings(),
+        vector_service=vector_service,
+        embedding_service=FakeEmbeddingService(),
+        settings=Settings(milvus_enabled=True, rag_embedding_dimensions=3),
     )
 
     result = indexer.rebuild(scopes=["shops"], page_size=50)
@@ -292,6 +390,8 @@ def test_indexer_does_not_switch_alias_when_bulk_validation_fails() -> None:
     assert result.failed == 1
     assert search_service.promoted == []
     assert search_service.discarded == ["food_shop_index_v1"]
+    assert vector_service.promoted == []
+    assert vector_service.discarded == ["food_shop_vectors_v1"]
 
 
 def test_indexer_rebuilds_seeded_rule_documents_without_java_export() -> None:
@@ -344,7 +444,7 @@ def test_indexer_syncs_single_document() -> None:
     indexer = SearchIndexer(
         export_client=export_client,
         search_service=search_service,
-        settings=Settings(),
+        settings=Settings(legacy_promotion_indexes_enabled=True),
     )
 
     result = indexer.sync_document(scope="activities", entity_id=7, entity_type="SECKILL")
@@ -363,7 +463,9 @@ def test_indexer_syncs_single_document_to_milvus_before_elasticsearch() -> None:
         search_service=search_service,
         vector_service=vector_service,  # type: ignore[arg-type]
         embedding_service=FakeEmbeddingService(),  # type: ignore[arg-type]
-        settings=Settings(milvus_enabled=True, rag_embedding_dimensions=3),
+        settings=Settings(
+            legacy_promotion_indexes_enabled=True, milvus_enabled=True, rag_embedding_dimensions=3,
+        ),
     )
 
     result = indexer.sync_document(scope="activities", entity_id=7, entity_type="SECKILL")
@@ -379,7 +481,7 @@ def test_indexer_deletes_missing_document() -> None:
     indexer = SearchIndexer(
         export_client=export_client,
         search_service=search_service,
-        settings=Settings(),
+        settings=Settings(legacy_promotion_indexes_enabled=True),
     )
 
     result = indexer.sync_document(scope="coupons", entity_id="missing")
@@ -398,7 +500,9 @@ def test_indexer_deletes_document_from_milvus_and_elasticsearch() -> None:
         search_service=search_service,
         vector_service=vector_service,  # type: ignore[arg-type]
         embedding_service=FakeEmbeddingService(),  # type: ignore[arg-type]
-        settings=Settings(milvus_enabled=True, rag_embedding_dimensions=3),
+        settings=Settings(
+            legacy_promotion_indexes_enabled=True, milvus_enabled=True, rag_embedding_dimensions=3,
+        ),
     )
 
     result = indexer.sync_document(scope="coupons", entity_id="missing")
@@ -481,7 +585,7 @@ def test_indexer_reconcile_keeps_unchanged_document() -> None:
     indexer = SearchIndexer(
         export_client=export_client,
         search_service=search_service,
-        settings=Settings(),
+        settings=Settings(legacy_promotion_indexes_enabled=True),
     )
 
     result = indexer.reconcile(scopes=["coupons"], page_size=100, prune_stale=False)
@@ -520,3 +624,69 @@ def test_indexer_reconcile_repairs_missing_milvus_vector() -> None:
     assert result.unchanged == 0
     assert search_service.single_calls == [("food_shop_index", "shop-1")]
     assert vector_service.upserts == [("food_shop_vectors", "shop-1")]
+
+
+@pytest.mark.parametrize("repair", ["sync", "scheduled_reconcile"])
+def test_indexer_repairs_failed_elasticsearch_write_without_embedding_again(repair: str) -> None:
+    from test_milvus_service import FakeMilvusClient
+
+    settings = Settings(milvus_enabled=True, rag_embedding_dimensions=3)
+    client = FakeMilvusClient()
+    export = FakeExportClient()
+    search = FakeSearchService()
+    embedding = FakeEmbeddingService()
+    indexer = SearchIndexer(
+        export_client=export,
+        search_service=search,
+        vector_service=MilvusVectorService(settings, client=client),
+        embedding_service=embedding,
+        settings=settings,
+    )
+    search.single_failure = True
+    assert indexer.sync_document("shops", 1).failed == 1
+    assert "shops-1" in client.stored
+    assert search.get_document("food_shop_index", "shops-1") is None
+
+    search.single_failure = False
+    result = (
+        indexer.sync_document("shops", 1)
+        if repair == "sync"
+        else indexer.reconcile(["shops"], prune_stale=False)
+    )
+
+    assert result.failed == 0
+    assert search.get_document("food_shop_index", "shops-1") is not None
+    assert embedding.batch_sizes == [1]
+
+
+@pytest.mark.parametrize("semantic_change", [False, True])
+def test_indexer_reconcile_reembeds_only_when_document_input_changes(semantic_change: bool) -> None:
+    from test_milvus_service import FakeMilvusClient
+
+    settings = Settings(milvus_enabled=True, rag_embedding_dimensions=3)
+    client = FakeMilvusClient()
+    export = FakeExportClient()
+    search = FakeSearchService()
+    embedding = FakeEmbeddingService()
+    indexer = SearchIndexer(
+        export_client=export,
+        search_service=search,
+        vector_service=MilvusVectorService(settings, client=client),
+        embedding_service=embedding,
+        settings=settings,
+    )
+    assert indexer.sync_document("shops", 1).failed == 0
+    original = search.get_document("food_shop_index", "shops-1")
+    assert original is not None
+    updated = original.model_copy(update={
+        "content": "Different business description" if semantic_change else original.content,
+        "metadata": {"avgPrice": 7500, "status": 1},
+    })
+    export.documents_by_scope["shops"] = [updated]
+
+    result = indexer.reconcile(["shops"], prune_stale=False)
+
+    assert result.upserted == 1
+    assert search.get_document("food_shop_index", "shops-1") == updated
+    assert client.stored["shops-1"]["price"] == 7500
+    assert embedding.batch_sizes == ([1, 1] if semantic_change else [1])

@@ -8,18 +8,38 @@ from app.rag.reranker import RerankResult
 from app.rag.retriever import RagRetriever, RetrievalResult
 from app.recommend.chain import IntentEvidence, RecommendChain, RecommendQueryRewrite, _fallback_rewrite
 from app.search.schemas import SearchDocument, SearchFilters, SearchHit
+from app.trade.gateway_client import GatewayQueryResult, TradeGatewayClient
+
+
+def _mock_business_pages(monkeypatch, entity, rows, *, max_avg_price_cents):
+    def get_discovery(self, params):
+        assert params["entity"] == entity
+        assert params["maxAvgPriceCents"] == max_avg_price_cents
+        key = entity + "Id"
+        ids = [row["metadata"][key] for row in rows]
+        if params["idsOnly"]:
+            return GatewayQueryResult(capability="discovery", status="success", data={"ids": ids, "total": len(ids)})
+        allowed = params[entity + "Ids"]
+        items = [row for row in rows if row["metadata"][key] in allowed]
+        return GatewayQueryResult(capability="discovery", status="success", data={"items": items, "total": len(items)})
+
+    monkeypatch.setattr(TradeGatewayClient, "get_discovery", get_discovery)
 
 
 def test_recommend_worker_searches_task_objective_with_current_request_filters(monkeypatch):
     request = "推荐川菜和粤菜餐厅，人均120元以内"
 
     class Retriever:
-        def retrieve(self, agent, query, **kwargs):
+        def retrieve_scoped(self, agent, query, **kwargs):
             assert query == "推荐粤菜餐厅"
             assert kwargs["original_query"] == request
-            assert kwargs["filters"].max_avg_price_cents == 12000
+            assert kwargs["shop_ids"] == [1]
             return RetrievalResult(agent=agent, query=query)
 
+    _mock_business_pages(monkeypatch, "shop", [{
+        "id": "shop-1", "title": "粤菜馆", "content": "公开描述", "source": "food_shop_index",
+        "metadata": {"shopId": 1, "avgPrice": 9800},
+    }], max_avg_price_cents=12000)
     chain = RecommendChain(Settings(llm_router_enabled=False), retriever=Retriever())
     monkeypatch.setattr("app.agents.recommend_agent.RecommendChain", lambda: chain)
     result = recommend_agent_node({
@@ -31,6 +51,7 @@ def test_recommend_worker_searches_task_objective_with_current_request_filters(m
 
     assert result["query"] == request
     assert result["rewritten_query"] == "推荐粤菜餐厅"
+    assert result["rag_mode"].endswith("_no_hit")
 
 
 def test_single_recommendation_keeps_named_comparison_targets(monkeypatch):
@@ -48,22 +69,26 @@ def test_single_recommendation_keeps_named_comparison_targets(monkeypatch):
     assert result["query"] == request
 
 
-def test_generic_budget_discovery_keeps_filters_and_answer_question():
+def test_generic_budget_discovery_keeps_filters_and_answer_question(monkeypatch):
     message = "这次改为人均80元以内，推荐适合聚餐的餐厅并说明价格依据。"
 
     class Search:
         def search_many(self, indices, query, **kwargs):
             assert query == "聚餐 餐厅"
             assert message in kwargs["original_query"]
-            assert kwargs["filters"].max_avg_price_cents == 8000
+            assert kwargs["filters"].candidate_ids.ids == [1]
             return [SearchHit(id="shop-1", title="测试餐厅", content="适合朋友聚餐",
-                              source="food_shop_index", metadata={"avgPrice": 6800})]
+                              source="food_shop_index", metadata={"shopId": 1, "avgPrice": 9900})]
 
     class Ranker:
         def rerank(self, query, hits, **kwargs):
             assert query == "聚餐 餐厅"
             return RerankResult(hits=hits, applied=True)
 
+    _mock_business_pages(monkeypatch, "shop", [{
+        "id": "shop-1", "title": "测试餐厅", "content": "公开描述", "source": "food_shop_index",
+        "metadata": {"shopId": 1, "avgPrice": 6800},
+    }], max_avg_price_cents=8000)
     settings = Settings()
     chain = RecommendChain(settings, retriever=RagRetriever(
         settings, search_service=Search(), reranker=Ranker()))
@@ -315,20 +340,22 @@ def test_current_dining_conditions_replace_conflicting_history_and_model_terms(m
     assert all(item.value != "微辣" for item in rewrite.evidence)
 
 
-def test_fresh_package_recommendation_with_temporary_restrictions_runs_retrieval():
+def test_fresh_package_recommendation_with_temporary_restrictions_runs_retrieval(monkeypatch):
+    titles = ["三人海鲜套餐", "三人清淡套餐", "三人麻辣套餐"]
+    rows = [{"id": f"package-{index}", "title": title, "content": "适合三人",
+             "source": "food_package_index", "metadata": {"packageId": index, "shopId": 7}}
+            for index, title in enumerate(titles, start=1)]
+    _mock_business_pages(monkeypatch, "package", rows, max_avg_price_cents=8000)
+
     class Retriever:
-        def retrieve(self, agent, query, **kwargs):
+        def retrieve_scoped(self, agent, query, **kwargs):
             assert "package_recommendation" in kwargs["capabilities"]
-            return RetrievalResult(agent=agent, query=query, hits=[
-                SearchHit(id="item-1", title="三人海鲜套餐", content="适合三人", source="food_package_index"),
-                SearchHit(id="item-3", title="三人麻辣套餐", content="适合三人", source="food_package_index"),
-                SearchHit(id="item-2", title="三人清淡套餐", content="适合三人",
-                          source="food_package_index"),
-            ])
+            assert kwargs["package_ids"] == [1, 2, 3]
+            return RetrievalResult(agent=agent, query=query, hits=[SearchHit(**row) for row in rows])
 
     result = RecommendChain(Settings(), retriever=Retriever()).run(
         "推荐适合三人的套餐，人均八十，今晚不吃海鲜也不吃辣")
-    assert [hit["id"] for hit in result.context] == ["item-2"]
+    assert [hit["id"] for hit in result.context] == ["package-2"]
     assert result.session_constraints["party_size"] == 3
     assert "避免海鲜" in result.session_constraints["dietary_requirements"]
 

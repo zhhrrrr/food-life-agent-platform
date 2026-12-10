@@ -87,4 +87,10 @@ public class BusinessRabbitMqConfiguration {
         return BindingBuilder.bind(queue).to(exchange).with(BusinessMqTopics.REVIEW_HIDDEN);
     }
 
+    @Bean
+    public Binding searchShopReviewStatsChangedBinding(@Qualifier("businessSearchSyncQueue") Queue queue,
+                                                       @Qualifier("shopReviewExchange") DirectExchange exchange) {
+        return BindingBuilder.bind(queue).to(exchange).with(BusinessMqTopics.SHOP_REVIEW_STATS_CHANGED);
+    }
+
 }

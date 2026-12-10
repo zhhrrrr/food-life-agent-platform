@@ -162,3 +162,63 @@ def test_review_projection_acknowledges_only_after_both_writes(failed_scope, mon
     expected = ("ack", {"delivery_tag": 7}) if failed_scope is None else (
         "nack", {"delivery_tag": 7, "requeue": False})
     assert acknowledgments == [expected]
+
+
+@pytest.mark.parametrize("projection_failed", [False, True])
+def test_committed_review_stats_event_refreshes_only_the_shop(projection_failed, monkeypatch) -> None:
+    calls = []
+
+    class Indexer:
+        def __init__(self, **kwargs):
+            pass
+
+        def sync_document(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(failed=int(projection_failed))
+
+    monkeypatch.setattr("app.sync.es_sync_consumer.SearchIndexer", Indexer)
+    acknowledgments = []
+    channel = SimpleNamespace(
+        basic_ack=lambda **kwargs: acknowledgments.append(("ack", kwargs)),
+        basic_nack=lambda **kwargs: acknowledgments.append(("nack", kwargs)),
+    )
+    EsSyncConsumer(Settings())._consume(
+        channel, SimpleNamespace(delivery_tag=7), SimpleNamespace(message_id="review-stats-2"),
+        json.dumps({"tag": "shop.review-stats.changed", "payload": {"shopId": 1}}).encode(),
+        "business",
+    )
+
+    assert calls == [{"scope": "shops", "entity_id": 1}]
+    expected = ("nack", {"delivery_tag": 7, "requeue": False}) if projection_failed else (
+        "ack", {"delivery_tag": 7})
+    assert acknowledgments == [expected]
+
+
+@pytest.mark.parametrize("scope,action", [("activities", "DELETE"), ("coupons", "UPSERT")])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_trade_promotion_events_ack_with_projection_opt_in(scope, action, enabled, monkeypatch) -> None:
+    calls = []
+
+    class Indexer:
+        def __init__(self, **kwargs):
+            assert enabled
+
+        def sync_document(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(failed=0)
+
+    monkeypatch.setattr("app.sync.es_sync_consumer.SearchIndexer", Indexer)
+    acknowledgments = []
+    channel = SimpleNamespace(
+        basic_ack=lambda **kwargs: acknowledgments.append(("ack", kwargs["delivery_tag"])),
+        basic_nack=lambda **kwargs: acknowledgments.append(("nack", kwargs["delivery_tag"])),
+    )
+    payload = {"scope": scope, "entityId": 1, "action": action}
+    EsSyncConsumer(Settings(legacy_promotion_indexes_enabled=enabled))._consume(
+        channel, SimpleNamespace(delivery_tag=8), SimpleNamespace(message_id="promotion-1"),
+        json.dumps({"tag": "search.document.changed", "payload": payload}).encode(), "trade",
+    )
+
+    assert acknowledgments == [("ack", 8)]
+    expected = [{"scope": scope, "entity_id": 1, "entity_type": None, "action": action}]
+    assert calls == (expected if enabled else [])

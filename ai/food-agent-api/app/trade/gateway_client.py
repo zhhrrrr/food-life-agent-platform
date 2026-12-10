@@ -71,6 +71,15 @@ class TradeGatewayClient:
             reference_title=f"套餐 {package_id} 实时交易快照",
         )
 
+    def get_discovery(self, params: dict[str, object]) -> GatewayQueryResult:
+        return self._get(capability="structured_discovery", path="/api/shop/discovery", params=params,
+                         reference_id="business-discovery", reference_title="有效商家与套餐数据库查询")
+
+    def get_shop_snapshots(self, shop_ids: list[int]) -> GatewayQueryResult:
+        return self._get(capability="shop_snapshots", path="/api/shop/discovery/snapshots",
+                         params={"shopIds": shop_ids},
+                         reference_id="shop-snapshots", reference_title="在营商家实时快照")
+
     def preview_normal_order(self, package_id: int, quantity: int, authorization: str,
                              user_coupon_id: int | None = None, auto_coupon: bool = False) -> GatewayQueryResult:
         params = {"packageId": package_id, "quantity": quantity, "autoCoupon": str(auto_coupon).lower()}

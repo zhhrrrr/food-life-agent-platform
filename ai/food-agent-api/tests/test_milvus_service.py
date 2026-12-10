@@ -1,5 +1,7 @@
 from typing import Any
 
+import pytest
+
 from app.core.config import Settings
 from app.search.schemas import SearchDocument, SearchFilters
 from app.vector.collection_names import collection_aliases_for_scopes
@@ -27,6 +29,9 @@ class FakeMilvusClient:
         self.create_request: dict[str, Any] | None = None
         self.loaded = True
         self.load_count = 0
+        self.field_names = {"id", "embedding", "content_hash", "embedding_hash"}
+        self.stored: dict[str, dict[str, Any]] = {}
+        self.read_request: dict[str, Any] = {}
 
     def create_collection(self, **kwargs: Any) -> None:
         self.create_request = kwargs
@@ -34,6 +39,25 @@ class FakeMilvusClient:
     def insert(self, **kwargs: Any) -> dict[str, int]:
         self.inserted.extend(kwargs["data"])
         return {"insert_count": len(kwargs["data"])}
+
+    def upsert(self, **kwargs: Any) -> dict[str, int]:
+        for row in kwargs["data"]:
+            if "embedding_hash" in row and "embedding_hash" not in self.field_names:
+                raise ValueError("unexpected embedding_hash field")
+            self.stored[row["id"]] = row
+        return {"upsert_count": len(kwargs["data"])}
+
+    def describe_collection(self, **kwargs: Any) -> dict[str, Any]:
+        return {"fields": [{"name": name} for name in self.field_names]}
+
+    def get(self, **kwargs: Any) -> list[dict[str, Any]]:
+        self.read_request = kwargs
+        assert set(kwargs["output_fields"]) <= self.field_names
+        return [
+            {key: self.stored[identifier].get(key) for key in kwargs["output_fields"]}
+            for identifier in kwargs["ids"]
+            if identifier in self.stored
+        ]
 
     def flush(self, **kwargs: Any) -> None:
         self.flush_count += 1
@@ -125,6 +149,7 @@ def test_milvus_collection_has_vector_and_reconciliation_fields() -> None:
         "source",
         "metadata",
         "content_hash",
+        "embedding_hash",
         "status",
         "valid_start",
         "valid_end",
@@ -148,8 +173,80 @@ def test_milvus_rows_store_vectors_and_filterable_business_fields() -> None:
     assert row["status"] == 1
     assert row["price"] == 9900
     assert len(row["content_hash"]) == 64
+    assert len(row["embedding_hash"]) == 64
+    assert row["embedding_hash"] != row["content_hash"]
     assert row["valid_start"] > 0
     assert client.flush_count == 1
+
+
+def test_milvus_reads_reusable_vectors_with_strong_consistency() -> None:
+    client = FakeMilvusClient()
+    service = MilvusVectorService(
+        Settings(milvus_enabled=True, rag_embedding_dimensions=3, milvus_consistency_level="Eventually"),
+        client=client,
+    )
+    document = _document()
+    vector = [1.0, 0.0, 0.0]
+    assert service.upsert_document("alias", document, vector)
+
+    updated = document.model_copy(update={"metadata": {"price": 8900, "status": 1}})
+    assert service.document_state("alias", document).matches
+    state = service.document_state("alias", updated)
+    assert not state.matches
+    assert state.reusable_vector == vector
+    assert client.read_request["consistency_level"] == "Strong"
+    assert service.upsert_document("alias", updated, state.reusable_vector)
+    assert client.stored[document.id]["price"] == 8900
+
+
+@pytest.mark.parametrize("vector", [[1.0], [float("nan"), 1.0, 0.0], [0.0, 0.0, 0.0], None])
+def test_milvus_rejects_invalid_stored_vectors(vector: Any) -> None:
+    client = FakeMilvusClient()
+    service = MilvusVectorService(Settings(milvus_enabled=True, rag_embedding_dimensions=3), client=client)
+    document = _document()
+    assert service.upsert_document("alias", document, [1.0, 0.0, 0.0])
+    client.stored[document.id]["embedding"] = vector
+
+    state = service.document_state("alias", document)
+
+    assert not state.matches
+    assert state.reusable_vector is None
+
+
+def test_milvus_legacy_alias_accepts_writes_and_checks_full_document() -> None:
+    client = FakeMilvusClient()
+    client.field_names.remove("embedding_hash")
+    service = MilvusVectorService(Settings(milvus_enabled=True, rag_embedding_dimensions=3), client=client)
+    document = _document()
+
+    assert service.upsert_document("alias", document, [1.0, 0.0, 0.0])
+
+    assert "embedding_hash" not in client.stored[document.id]
+    state = service.document_state("alias", document)
+    assert state.matches
+    assert state.reusable_vector is None
+    assert "embedding_hash" not in client.read_request["output_fields"]
+
+
+@pytest.mark.parametrize("changed", [
+    {"embedding_model": "different-model"},
+    {"embedding_provider": "siliconflow"},
+    {"embedding_base_url": "https://embeddings.example/v1"},
+    {"embedding_revision": "deployment-2"},
+    {"rag_embedding_dimensions": 4},
+])
+def test_milvus_embedding_configuration_changes_invalidate_matching_document(changed: dict) -> None:
+    client = FakeMilvusClient()
+    settings = Settings(milvus_enabled=True, rag_embedding_dimensions=3)
+    document = _document()
+    original = MilvusVectorService(settings, client=client)
+    assert original.upsert_document("alias", document, [1.0, 0.0, 0.0])
+    upgraded = MilvusVectorService(settings.model_copy(update=changed), client=client)
+
+    state = upgraded.document_state("alias", document)
+
+    assert not state.matches
+    assert state.reusable_vector is None
 
 
 def test_milvus_explicit_flush_can_be_disabled_for_lite() -> None:

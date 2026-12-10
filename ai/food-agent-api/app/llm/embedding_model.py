@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from typing import Any
 
@@ -12,6 +13,20 @@ class EmbeddingModelUnavailableError(RuntimeError):
     pass
 
 
+def resolve_embedding_base_url(settings: Settings) -> str | None:
+    provider = settings.embedding_provider.strip().lower()
+    configured_url = settings.embedding_base_url.strip()
+    if configured_url:
+        return configured_url
+    if provider == "zhipu":
+        return ZHIPU_OPENAI_COMPATIBLE_BASE_URL
+    if provider == "siliconflow":
+        return SILICONFLOW_OPENAI_COMPATIBLE_BASE_URL
+    if provider == "openai":
+        return os.getenv("OPENAI_BASE_URL") or None
+    return None
+
+
 def resolve_embedding_model_options(settings: Settings) -> dict[str, Any]:
     provider = settings.embedding_provider.strip().lower()
     if provider not in {"openai", "zhipu", "siliconflow", "openai_compatible"}:
@@ -23,11 +38,7 @@ def resolve_embedding_model_options(settings: Settings) -> dict[str, Any]:
     if not settings.embedding_model.strip():
         raise EmbeddingModelUnavailableError("embedding model is not configured")
 
-    base_url = settings.embedding_base_url.strip() or None
-    if provider == "zhipu" and base_url is None:
-        base_url = ZHIPU_OPENAI_COMPATIBLE_BASE_URL
-    if provider == "siliconflow" and base_url is None:
-        base_url = SILICONFLOW_OPENAI_COMPATIBLE_BASE_URL
+    base_url = resolve_embedding_base_url(settings)
     if provider == "openai_compatible" and base_url is None:
         raise EmbeddingModelUnavailableError(
             "embedding base URL is required for openai_compatible provider"

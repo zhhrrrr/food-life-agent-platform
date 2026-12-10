@@ -1,4 +1,7 @@
 import logging
+import math
+from collections.abc import Iterable, Iterator, Sized
+from itertools import batched
 from time import monotonic
 
 from langsmith import traceable
@@ -14,12 +17,24 @@ from app.search.index_names import (
     index_names_for_scopes,
     recommend_scopes_for_capabilities,
 )
-from app.search.schemas import SearchFilters, SearchHit
+from app.search.schemas import CandidateIdFilter, CandidateSearchScope, SearchFilters, SearchHit
 from app.search.search_service import SearchService
+from app.tools.budget import CURRENT_TOOL_BUDGET, CURRENT_TOOL_DEADLINE, ToolBudgetExceeded
 from app.vector.collection_names import collection_aliases_for_scopes
 from app.vector.milvus_service import MilvusVectorService
 
 logger = logging.getLogger("food_agent.rag.retriever")
+
+# Review filters use an OR of JSON-path comparisons for Milvus Lite.
+CANDIDATE_ID_BATCH_SIZE = 100
+
+
+def _trace_scoped_inputs(inputs: dict) -> dict:
+    summary = dict(inputs)
+    for key in ("shop_ids", "package_ids"):
+        ids = summary.pop(key, None)
+        summary[f"{key}_count"] = len(ids) if isinstance(ids, Sized) else None
+    return trace_inputs(summary)
 
 
 class RetrievalResult(BaseModel):
@@ -119,27 +134,158 @@ class RagRetriever:
                     agent,
                     type(exc).__name__,
                 )
+        return self._finish_retrieval(
+            agent, query, size, candidate_size, lexical_hits, vector_hits,
+            indices=indices, started=started, rerank_query=rerank_query or original_query or query,
+            filters=filters,
+        )
+
+    @traceable(
+        name="rag.retrieve_scoped", run_type="retriever",
+        process_inputs=_trace_scoped_inputs, process_outputs=redact,
+    )
+    def retrieve_scoped(
+        self,
+        agent: str,
+        query: str,
+        size: int = 3,
+        *,
+        shop_ids: Iterable[int] | None = None,
+        package_ids: Iterable[int] | None = None,
+        scopes: list[str] | None = None,
+        original_query: str | None = None,
+        rerank_query: str | None = None,
+        capabilities: list[str] | None = None,
+    ) -> RetrievalResult:
+        """Rank business-eligible documents using bounded provider filters.
+
+        Elasticsearch uses the same DFS index set for every batch, so raw BM25
+        scores can be merged across filters against a stable index. Milvus scores
+        share a metric and query vector, while ANN recall remains approximate.
+        """
+        started = monotonic()
+        if agent != "recommend" or size <= 0:
+            return RetrievalResult(agent=agent, query=query)
+        _check_scoped_deadline()
+        selected = set(scopes if scopes is not None else self._scopes_for_agent(agent, capabilities))
+        shops = None if shop_ids is None else _candidate_ids(shop_ids)
+        packages = _candidate_ids(package_ids or ())
+        shop_scopes: list[CandidateSearchScope] = []
+        package_scopes: list[CandidateSearchScope] = []
+        if shops:
+            if "shops" in selected:
+                shop_scopes.append("shops")
+            if "reviews" in selected:
+                shop_scopes.append("reviews")
+        if packages and (shops is None or shops):
+            if "packages" in selected:
+                package_scopes.append("packages")
+            if "reviews" in selected and shops is None:
+                package_scopes.append("reviews")
+        if not shop_scopes and not package_scopes:
+            return RetrievalResult(agent=agent, query=query)
+        if self.strict and self.settings.rag_hybrid_enabled and not self.settings.milvus_enabled:
+            raise RuntimeError("Hybrid evaluation requires Milvus")
+
+        candidate_size = max(size, self.settings.rag_candidate_size)
+        smaller_vector_scores_first = self.settings.milvus_metric_type.upper() == "L2"
+        indices = index_names_for_scopes(self.settings, [*shop_scopes, *package_scopes])
+        query_vector = None
+        if self.vector_service is not None and self.embedding_service is not None:
+            _check_scoped_deadline()
+            try:
+                query_vector = self.embedding_service.embed_query(_embedding_query(query, original_query))
+            except Exception as exc:  # noqa: BLE001 - isolate the external provider.
+                self._handle_scoped_provider_failure("embedding", exc)
+
+        lexical_hits: list[SearchHit] = []
+        vector_hits: list[SearchHit] = []
+        for candidate in _candidate_batches(shops or set(), packages, shop_scopes, package_scopes):
+            filters = SearchFilters(candidate_ids=candidate, active_only=False)
+            restrict_package_shops = candidate.entity == "package" and shops is not None
+            # Read the exact package batch before checking shop membership so an
+            # outdated relationship cannot crowd out another eligible package.
+            request_size = max(candidate_size, len(candidate.ids)) if restrict_package_shops else candidate_size
+            _check_scoped_deadline()
+            try:
+                batch = self.search_service.search_many(
+                    indices, query, size=request_size, original_query=original_query, filters=filters,
+                )
+            except Exception as exc:  # noqa: BLE001 - isolate the external provider.
+                self._handle_scoped_provider_failure("elasticsearch", exc)
+            else:
+                lexical_hits = _merge_scoped_hits(lexical_hits, batch, candidate, shops, candidate_size)
+
+            if query_vector is None or self.vector_service is None:
+                continue
+            for collection in collection_aliases_for_scopes(self.settings, candidate.scopes):
+                _check_scoped_deadline()
+                try:
+                    batch = self.vector_service.search_many(
+                        [collection], query_vector, size=request_size, filters=filters,
+                    )
+                except Exception as exc:  # noqa: BLE001 - isolate the external provider.
+                    self._handle_scoped_provider_failure("milvus", exc)
+                else:
+                    vector_hits = _merge_scoped_hits(
+                        vector_hits, batch, candidate, shops, candidate_size,
+                        smaller_scores_first=smaller_vector_scores_first,
+                    )
+
+        return self._finish_retrieval(
+            agent, query, size, candidate_size, lexical_hits, vector_hits,
+            indices=indices, started=started, rerank_query=rerank_query or original_query or query,
+            scoped=True,
+        )
+
+    def _handle_scoped_provider_failure(self, provider: str, exc: Exception) -> None:
+        if self.strict or isinstance(exc, ToolBudgetExceeded):
+            raise exc
+        logger.warning("rag_scoped_provider_failed provider=%s error=%s", provider, type(exc).__name__)
+
+    def _finish_retrieval(
+        self,
+        agent: str,
+        query: str,
+        size: int,
+        candidate_size: int,
+        lexical_hits: list[SearchHit],
+        vector_hits: list[SearchHit],
+        *,
+        indices: list[str],
+        started: float,
+        rerank_query: str,
+        filters: SearchFilters | None = None,
+        scoped: bool = False,
+    ) -> RetrievalResult:
         if lexical_hits and vector_hits:
             fused_hits = reciprocal_rank_fusion(
                 [("bm25", lexical_hits), ("vector", vector_hits)],
                 rank_constant=self.settings.rag_rrf_k,
             )
+            if scoped:
+                fused_hits.sort(key=lambda hit: (-hit.score, hit.id))
         else:
             fused_hits = lexical_hits or vector_hits
+        if scoped:
+            _check_scoped_deadline()
         rerank_result = self.reranker.rerank(
-            rerank_query or original_query or query,
+            rerank_query,
             fused_hits,
             size=candidate_size,
         )
+        if scoped:
+            _check_scoped_deadline()
         reranked_hits = rerank_result.hits
-        if agent == "recommend" and filters is not None:
+        legacy_recommendation = agent == "recommend" and not scoped
+        if legacy_recommendation and filters is not None:
             reranked_hits = self._with_shop_price_evidence(reranked_hits, filters)
         hits = (
             self._diversify(
                 reranked_hits, size=size, max_per_source=2,
                 require_shop_price=filters is not None and (
                     filters.min_avg_price_cents is not None or filters.max_avg_price_cents is not None))
-            if agent == "recommend"
+            if legacy_recommendation
             else reranked_hits[:size]
         )
         mode = _retrieval_mode(
@@ -239,6 +385,78 @@ class RagRetriever:
             if len(selected) >= size:
                 break
         return selected
+
+
+def _check_scoped_deadline() -> None:
+    deadline = CURRENT_TOOL_DEADLINE.get()
+    budget = CURRENT_TOOL_BUDGET.get()
+    if (deadline is not None and monotonic() >= deadline) or (budget is not None and budget.remaining() <= 0):
+        raise ToolBudgetExceeded("scoped retrieval time budget exhausted")
+
+
+def _candidate_ids(values: Iterable[int]) -> set[int]:
+    return {value for value in values if type(value) is int and value > 0}
+
+
+def _candidate_batches(
+    shops: set[int],
+    packages: set[int],
+    shop_scopes: list[CandidateSearchScope],
+    package_scopes: list[CandidateSearchScope],
+) -> Iterator[CandidateIdFilter]:
+    if shop_scopes:
+        for batch in batched(sorted(shops), CANDIDATE_ID_BATCH_SIZE):
+            yield CandidateIdFilter(entity="shop", scopes=shop_scopes, ids=list(batch))
+    if package_scopes:
+        for batch in batched(sorted(packages), CANDIDATE_ID_BATCH_SIZE):
+            yield CandidateIdFilter(entity="package", scopes=package_scopes, ids=list(batch))
+
+
+def _merge_scoped_hits(
+    previous: list[SearchHit],
+    new: list[SearchHit],
+    candidate: CandidateIdFilter,
+    allowed_shops: set[int] | None,
+    size: int,
+    *,
+    smaller_scores_first: bool = False,
+) -> list[SearchHit]:
+    batch_ids = set(candidate.ids)
+    eligible = [
+        hit for hit in new
+        if math.isfinite(hit.score) and _matches_candidate(hit, candidate, batch_ids, allowed_shops)
+    ]
+    ranked = sorted(
+        [*previous, *eligible],
+        key=lambda hit: (hit.score if smaller_scores_first else -hit.score, hit.id),
+    )
+    unique: dict[str, SearchHit] = {}
+    for hit in ranked:
+        unique.setdefault(hit.id, hit)
+    return list(unique.values())[:size]
+
+
+def _matches_candidate(
+    hit: SearchHit,
+    candidate: CandidateIdFilter,
+    batch_ids: set[int],
+    allowed_shops: set[int] | None,
+) -> bool:
+    related_id = hit.metadata.get(candidate.metadata_field)
+    if type(related_id) is not int or related_id not in batch_ids:
+        return False
+    if candidate.entity == "package" and allowed_shops is not None:
+        shop_id = hit.metadata.get("shopId")
+        if type(shop_id) is not int or shop_id not in allowed_shops:
+            return False
+    if f"{candidate.entity}s" in candidate.scopes and hit.id == f"{candidate.entity}-{related_id}":
+        return True
+    review_id = hit.metadata.get("reviewId")
+    return (
+        "reviews" in candidate.scopes
+        and type(review_id) is int and review_id > 0
+        and hit.id == f"review-{review_id}"
+    )
 
 
 def _matches_avg_price(hit: SearchHit, filters: SearchFilters) -> bool:

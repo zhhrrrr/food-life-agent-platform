@@ -259,6 +259,12 @@ def test_recommend_capability_limits_retrieval_indices() -> None:
     ]
 
 
+def test_package_and_budget_recommendations_use_only_shop_and_package_indices() -> None:
+    assert recommend_scopes_for_capabilities(["package_recommendation", "budget_filter"]) == [
+        "packages", "shops",
+    ]
+
+
 def test_recommend_retrieval_diversifies_sources() -> None:
     class RankedSearchService:
         def search_many(self, *args: object, **kwargs: object) -> list[SearchHit]:
@@ -345,8 +351,6 @@ def test_rag_retriever_searches_recommend_indices() -> None:
                 "food_shop_index",
                 "food_package_index",
                 "food_review_index",
-                "food_activity_index",
-                "food_coupon_index",
             ],
             "query": "\u5ddd\u83dc\u9986",
             "size": 25,

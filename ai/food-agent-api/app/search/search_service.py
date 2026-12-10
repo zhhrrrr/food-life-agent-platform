@@ -6,7 +6,7 @@ from typing import Any
 from app.core.config import Settings, get_settings
 from app.search.es_client import get_es_client
 from app.search.index_schema import index_definition
-from app.search.schemas import SearchDocument, SearchFilters, SearchHit
+from app.search.schemas import CandidateIdFilter, SearchDocument, SearchFilters, SearchHit
 
 try:
     from elasticsearch.helpers import bulk as es_bulk
@@ -54,6 +54,8 @@ class SearchService:
             "allow_no_indices": not self.strict,
             "search_type": "dfs_query_then_fetch",
         }
+        if filters is not None and filters.candidate_ids is not None:
+            request["sort"] = [{"_score": "desc"}, {"id": "asc"}]
         if self.settings.es_search_min_score > 0:
             request["min_score"] = self.settings.es_search_min_score
 
@@ -108,7 +110,9 @@ class SearchService:
                 }
             }
         )
-        client.indices.update_aliases(actions=actions)
+        result = client.indices.update_aliases(actions=actions)
+        if result.get("acknowledged") is not True or result.get("errors"):
+            raise RuntimeError(f"Alias promotion could not be confirmed for {alias} and {physical_index}")
 
     def discard_index(self, index: str) -> None:
         client = self._required_client()
@@ -336,6 +340,8 @@ class SearchService:
     @staticmethod
     def _filter_clauses(filters: SearchFilters) -> list[dict[str, Any]]:
         clauses: list[dict[str, Any]] = []
+        if filters.candidate_ids is not None:
+            clauses.append(_candidate_id_clause(filters.candidate_ids))
         if filters.shop_ids:
             clauses.append({"terms": {"metadata.shopId": filters.shop_ids}})
         if filters.active_only:
@@ -414,6 +420,21 @@ class SearchService:
             if generic_clause:
                 clauses.append(generic_clause)
         return clauses
+
+
+def _candidate_id_clause(candidate: CandidateIdFilter) -> dict[str, Any]:
+    related_ids = {"terms": {f"metadata.{candidate.metadata_field}": candidate.ids}}
+    document_types: list[dict[str, Any]] = []
+    if f"{candidate.entity}s" in candidate.scopes:
+        document_types.append({"ids": {"values": candidate.document_ids}})
+    if "reviews" in candidate.scopes:
+        document_types.append({"exists": {"field": "metadata.reviewId"}})
+    if not document_types:
+        return {"match_none": {}}
+    return {"bool": {"filter": [
+        related_ids,
+        {"bool": {"should": document_types, "minimum_should_match": 1}},
+    ]}}
 
 
 def _price_filter_clause(

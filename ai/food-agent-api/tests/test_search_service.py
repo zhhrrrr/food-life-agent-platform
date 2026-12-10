@@ -1,5 +1,7 @@
 from typing import Any
 
+import pytest
+
 from app.core.config import Settings
 from app.search.index_schema import index_definition
 from app.search.schemas import SearchFilters
@@ -120,8 +122,9 @@ def test_promote_index_atomically_replaces_legacy_concrete_index(monkeypatch) ->
             assert index == "food_shop_index"
             return True
 
-        def update_aliases(self, *, actions: list[dict[str, Any]]) -> None:
+        def update_aliases(self, *, actions: list[dict[str, Any]]) -> dict[str, bool]:
             self.actions = actions
+            return {"acknowledged": True}
 
     class FakeElasticsearch:
         indices = FakeIndices()
@@ -144,6 +147,27 @@ def test_promote_index_atomically_replaces_legacy_concrete_index(monkeypatch) ->
             }
         },
     ]
+
+
+@pytest.mark.parametrize("response", [{"acknowledged": False}, {"acknowledged": True, "errors": True}])
+def test_promote_index_requires_successful_alias_update(monkeypatch, response) -> None:
+    class FakeIndices:
+        def exists_alias(self, *, name: str) -> bool:
+            return True
+
+        def get_alias(self, *, name: str) -> dict:
+            return {"food_shop_index_v1": {"aliases": {name: {"is_write_index": True}}}}
+
+        def update_aliases(self, *, actions: list[dict[str, Any]]) -> dict[str, bool]:
+            return response
+
+    class FakeElasticsearch:
+        indices = FakeIndices()
+
+    monkeypatch.setattr("app.search.search_service.get_es_client", FakeElasticsearch)
+
+    with pytest.raises(RuntimeError, match="Alias promotion could not be confirmed"):
+        SearchService(Settings(es_enabled=True)).promote_index("food_shop_index", "food_shop_index_v2")
 
 
 def test_list_document_ids_uses_pit_and_search_after(monkeypatch) -> None:

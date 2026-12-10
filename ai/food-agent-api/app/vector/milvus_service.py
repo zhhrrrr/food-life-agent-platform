@@ -2,16 +2,24 @@ import hashlib
 import json
 import logging
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 from app.core.config import Settings, get_settings
+from app.rag.embedding import document_embedding_hash, validate_embedding_vector
 from app.search.schemas import SearchDocument, SearchFilters, SearchHit
 from app.vector.milvus_client import ensure_collection_loaded, get_milvus_client
 
 logger = logging.getLogger("food_agent.vector.milvus_service")
 
 OUTPUT_FIELDS = ["id", "title", "content", "source", "metadata"]
+
+
+@dataclass(frozen=True)
+class VectorDocumentState:
+    matches: bool = False
+    reusable_vector: list[float] | None = None
 
 
 class MilvusVectorService:
@@ -36,6 +44,7 @@ class MilvusVectorService:
         schema.add_field("source", DataType.VARCHAR, max_length=256)
         schema.add_field("metadata", DataType.JSON)
         schema.add_field("content_hash", DataType.VARCHAR, max_length=64)
+        schema.add_field("embedding_hash", DataType.VARCHAR, max_length=64, default_value="")
         schema.add_field("status", DataType.INT64)
         schema.add_field("valid_start", DataType.INT64)
         schema.add_field("valid_end", DataType.INT64)
@@ -69,12 +78,13 @@ class MilvusVectorService:
             return 0, 0
 
         client = self._required_client()
+        stores_embedding_hash = self._stores_embedding_hash(client, collection)
         indexed = 0
         for start in range(0, len(materialized), self.settings.milvus_batch_size):
             batch_documents = materialized[start : start + self.settings.milvus_batch_size]
             batch_vectors = vectors[start : start + self.settings.milvus_batch_size]
             rows = [
-                self._row(document, vector)
+                self._row(document, vector, stores_embedding_hash)
                 for document, vector in zip(batch_documents, batch_vectors, strict=True)
             ]
             result = client.insert(
@@ -94,9 +104,11 @@ class MilvusVectorService:
         vector: list[float],
     ) -> bool:
         try:
-            result = self._required_client().upsert(
+            client = self._required_client()
+            stores_embedding_hash = self._stores_embedding_hash(client, collection)
+            result = client.upsert(
                 collection_name=collection,
-                data=[self._row(document, vector)],
+                data=[self._row(document, vector, stores_embedding_hash)],
                 timeout=self.settings.milvus_timeout_seconds,
             )
             return int(result.get("upsert_count", 1)) == 1
@@ -116,24 +128,46 @@ class MilvusVectorService:
             logger.exception("milvus_delete_failed collection=%s id=%s", collection, document_id)
             return False
 
-    def document_matches(self, collection: str, document: SearchDocument) -> bool:
+    def document_state(self, collection: str, document: SearchDocument) -> VectorDocumentState:
         try:
             client = self._required_client()
+            stores_embedding_hash = self._stores_embedding_hash(client, collection)
+            output_fields = ["id", "content_hash", "embedding"]
+            if stores_embedding_hash:
+                output_fields.append("embedding_hash")
             self._ensure_loaded(client, collection)
-            rows = client.query(
+            rows = client.get(
                 collection_name=collection,
                 ids=[document.id],
-                output_fields=["id", "content_hash"],
+                output_fields=output_fields,
+                consistency_level="Strong",
                 timeout=self.settings.milvus_timeout_seconds,
             )
-            return bool(rows) and rows[0].get("content_hash") == _document_hash(document)
         except Exception:
             logger.exception(
                 "milvus_document_check_failed collection=%s id=%s",
                 collection,
                 document.id,
             )
-            return False
+            return VectorDocumentState()
+
+        if len(rows) != 1 or rows[0].get("id") != document.id:
+            return VectorDocumentState()
+        row = rows[0]
+        if stores_embedding_hash and row.get("embedding_hash") != document_embedding_hash(
+            document, self.settings
+        ):
+            return VectorDocumentState()
+        try:
+            vector = validate_embedding_vector(
+                row.get("embedding"), self.settings.rag_embedding_dimensions
+            )
+        except (TypeError, ValueError, OverflowError):
+            return VectorDocumentState()
+        return VectorDocumentState(
+            matches=row.get("content_hash") == _document_hash(document),
+            reusable_vector=vector if stores_embedding_hash else None,
+        )
 
     def list_document_ids(self, collection: str, batch_size: int = 1000) -> set[str]:
         client = self._required_client()
@@ -165,6 +199,8 @@ class MilvusVectorService:
     ) -> list[SearchHit]:
         client = self._required_client()
         normalized_filters = filters or SearchFilters()
+        is_scoped = normalized_filters.candidate_ids is not None
+        is_scoped_l2 = is_scoped and self.settings.milvus_metric_type.upper() == "L2"
         hits: list[SearchHit] = []
         for collection in dict.fromkeys(collections):
             expression = self._filter_expression(normalized_filters, collection)
@@ -182,13 +218,15 @@ class MilvusVectorService:
                 consistency_level=self.settings.milvus_consistency_level,  # 一致性级别，控制查询的数据可见性
                 timeout=self.settings.milvus_timeout_seconds,              # 检索超时时间，单位为秒
             )
-            hits.extend(
-                hit
-                for hit in (
-                    self._to_search_hit(raw) for raw in (result[0] if result else [])
-                )
-                if hit.score >= self.settings.rag_vector_min_score
-            )
+            for raw in result[0] if result else []:
+                hit = self._to_search_hit(raw)
+                # L2 returns a distance. Keep the provider score for ranking
+                # and express the minimum relevance threshold as a similarity.
+                relevance = 1 / (1 + max(hit.score, 0)) if is_scoped_l2 else hit.score
+                if relevance >= self.settings.rag_vector_min_score:
+                    hits.append(hit)
+        if is_scoped:
+            return sorted(hits, key=lambda hit: (hit.score if is_scoped_l2 else -hit.score, hit.id))[:size]
         return sorted(hits, key=lambda hit: hit.score, reverse=True)[:size]
 
     def count_documents(self, collection: str) -> int:
@@ -272,10 +310,21 @@ class MilvusVectorService:
     def _ensure_loaded(self, client: Any, collection: str) -> None:
         ensure_collection_loaded(client, collection, self.settings.milvus_timeout_seconds)
 
-    @staticmethod
-    def _row(document: SearchDocument, vector: list[float]) -> dict[str, Any]:
+    def _stores_embedding_hash(self, client: Any, collection: str) -> bool:
+        # Resolve the schema from the active name, since a rebuild can switch an alias.
+        schema = client.describe_collection(
+            collection_name=collection, timeout=self.settings.milvus_timeout_seconds
+        )
+        return any(field["name"] == "embedding_hash" for field in schema["fields"])
+
+    def _row(
+        self,
+        document: SearchDocument,
+        vector: list[float],
+        stores_embedding_hash: bool,
+    ) -> dict[str, Any]:
         metadata = document.metadata
-        return {
+        row = {
             "id": document.id,
             "embedding": vector,
             "title": document.title,
@@ -297,26 +346,40 @@ class MilvusVectorService:
                 default=-1,
             ),
         }
+        if stores_embedding_hash:
+            row["embedding_hash"] = document_embedding_hash(document, self.settings)
+        return row
 
     @staticmethod
     def _to_search_hit(raw: dict[str, Any]) -> SearchHit:
         entity = dict(raw.get("entity") or {})
+        distance = raw.get("distance")
         return SearchHit(
             id=str(entity.get("id") or raw.get("id") or ""),
             title=str(entity.get("title") or ""),
             content=str(entity.get("content") or ""),
             source=str(entity.get("source") or ""),
-            score=float(raw.get("distance") or raw.get("score") or 0.0),
+            score=float(distance if distance is not None else raw.get("score") or 0.0),
             metadata=dict(entity.get("metadata") or {}),
         )
 
     @staticmethod
     def _filter_expression(filters: SearchFilters, collection: str = "") -> str:
         clauses: list[str] = []
+        candidate = filters.candidate_ids
+        if candidate is not None:
+            if "reviews" in candidate.scopes and collection.endswith("_review_vectors"):
+                clauses.append(_metadata_id_expression(candidate.metadata_field, candidate.ids))
+            elif (
+                f"{candidate.entity}s" in candidate.scopes
+                and collection.endswith(f"_{candidate.entity}_vectors")
+            ):
+                clauses.append(f"id in {json.dumps(candidate.document_ids)}")
+            else:
+                clauses.append('id == ""')
         if filters.shop_ids:
             # JSON-path IN is unavailable in Milvus Lite; comparisons work in both backends.
-            clauses.append("(" + " or ".join(
-                f'metadata["shopId"] == {shop_id}' for shop_id in filters.shop_ids) + ")")
+            clauses.append(_metadata_id_expression("shopId", filters.shop_ids))
         if filters.active_only:
             now = int(datetime.now(UTC).timestamp() * 1000)
             clauses.extend(
@@ -332,6 +395,10 @@ class MilvusVectorService:
         if maximum is not None:
             clauses.append(f"(price == -1 or price <= {maximum})")
         return " and ".join(clauses)
+
+
+def _metadata_id_expression(field: str, ids: list[int]) -> str:
+    return "(" + " or ".join(f'metadata["{field}"] == {entity_id}' for entity_id in ids) + ")"
 
 
 def _price_bounds_for_collection(

@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.foodlife.business.infrastructure.dao.IBusinessDiscoveryMapper">
+    <sql id="entityId">
+        <choose>
+            <when test="query.packageEntity">p.id</when>
+            <otherwise>s.id</otherwise>
+        </choose>
+    </sql>
+
+    <sql id="entityPrice">
+        <choose>
+            <when test="query.packageEntity">p.price</when>
+            <otherwise>s.avg_price</otherwise>
+        </choose>
+    </sql>
+
+    <sql id="entitySold">
+        <choose>
+            <when test="query.packageEntity">p.sold</when>
+            <otherwise>s.sold</otherwise>
+        </choose>
+    </sql>
+
+    <sql id="entities">
+        FROM shop s
+        <if test="query.packageEntity">
+            JOIN meal_package p ON p.shop_id = s.id
+        </if>
+    </sql>
+
+    <sql id="eligible">
+        s.status = 1
+        <if test="query.packageEntity">
+            AND p.status = 1 AND p.stock &gt; 0
+            <if test="!query.packageIds().isEmpty()">
+                AND p.id IN
+                <foreach collection="query.packageIds" item="id" open="(" separator="," close=")">#{id}</foreach>
+            </if>
+        </if>
+        <if test="!query.shopIds().isEmpty()">
+            AND s.id IN
+            <foreach collection="query.shopIds" item="id" open="(" separator="," close=")">#{id}</foreach>
+        </if>
+        <if test="!query.areas().isEmpty()">
+            AND s.area IN
+            <foreach collection="query.areas" item="area" open="(" separator="," close=")">#{area}</foreach>
+        </if>
+        <if test="query.minPriceCents() != null">
+            AND <include refid="entityPrice"/> &gt;= #{query.minPriceCents}
+        </if>
+        <if test="query.maxPriceCents() != null">
+            AND <include refid="entityPrice"/> &lt;= #{query.maxPriceCents}
+        </if>
+        <if test="query.minAvgPriceCents() != null">
+            AND s.avg_price &gt;= #{query.minAvgPriceCents}
+        </if>
+        <if test="query.maxAvgPriceCents() != null">
+            AND s.avg_price &lt;= #{query.maxAvgPriceCents}
+        </if>
+        <if test="query.minRating() != null">
+            <bind name="minScore" value="query.minScore()"/>
+            AND s.score &gt;= #{minScore}
+        </if>
+    </sql>
+
+    <select id="count" resultType="long">
+        SELECT COUNT(*)
+        <include refid="entities"/>
+        WHERE <include refid="eligible"/>
+    </select>
+
+    <select id="findCandidateIds" resultType="long">
+        SELECT <include refid="entityId"/>
+        <include refid="entities"/>
+        WHERE <include refid="eligible"/>
+          AND <include refid="entityId"/> &gt; #{query.afterId}
+        ORDER BY <include refid="entityId"/> ASC
+        LIMIT #{limit}
+    </select>
+
+    <select id="findDocuments" resultType="com.foodlife.business.infrastructure.dao.po.DiscoveryRow">
+        SELECT <include refid="entityId"/> AS id,
+            s.id AS shop_id, s.name AS shop_name, s.category_id, c.name AS category_name,
+            s.area, s.address, s.avg_price, s.sold AS shop_sold, s.comments, s.score, s.open_hours, s.status AS shop_status
+        <if test="query.packageEntity">
+            , p.name AS package_name, p.description, p.price, p.original_price, p.stock,
+              p.sold AS package_sold, p.status AS package_status, p.use_rule
+        </if>
+        <include refid="entities"/>
+        LEFT JOIN shop_category c ON c.id = s.category_id
+        WHERE <include refid="eligible"/>
+        ORDER BY
+        <choose>
+            <when test="query.sort() == 'sales_desc'">
+                <include refid="entitySold"/> DESC,
+            </when>
+            <when test="query.sort() == 'rating'">
+                s.score DESC,
+            </when>
+            <when test="query.sort() == 'price_asc'">
+                CASE WHEN <include refid="entityPrice"/> IS NULL THEN 1 ELSE 0 END,
+                <include refid="entityPrice"/> ASC,
+            </when>
+            <when test="query.sort() == 'price_desc'">
+                <include refid="entityPrice"/> DESC,
+            </when>
+        </choose>
+        <include refid="entityId"/> ASC
+        LIMIT #{limit} OFFSET #{offset}
+    </select>
+</mapper>

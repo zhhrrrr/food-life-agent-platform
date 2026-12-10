@@ -26,11 +26,15 @@ def test_general_cancellation_policy_does_not_require_a_specific_order():
     assert not selection.resolved
 
 
-def test_empty_recommendations_explain_current_budget_and_unverified_allergy():
+def test_empty_recommendations_explain_current_budget_and_unverified_allergy(monkeypatch):
+    from app.trade.gateway_client import GatewayQueryResult
+
     class EmptyRetriever:
         def retrieve(self, *args, **kwargs):
-            return type("Result", (), {"has_hits": False, "mode": "empty"})()
+            raise AssertionError("no SQL candidates should not open semantic retrieval")
 
+    monkeypatch.setattr("app.trade.gateway_client.TradeGatewayClient.get_discovery",
+                        lambda *_: GatewayQueryResult(capability="discovery", status="success", data={"total": 0}))
     result = RecommendChain(Settings(llm_router_enabled=False), retriever=EmptyRetriever()).run(
         "推荐人均80元以内的餐厅。我对花生过敏。", memory_context={"profile": {"allergy": ["花生"]}})
     for text in ("人均", "80", "花生", "交叉接触", "核验"):

@@ -6,6 +6,7 @@ from typing import Any
 
 from app.core.config import Settings, get_settings
 from app.indexing.indexer import SearchIndexer
+from app.search.index_names import LEGACY_PROMOTION_SEARCH_SCOPES
 
 logger = logging.getLogger("food_agent.sync.es")
 
@@ -73,6 +74,9 @@ class EsSyncConsumer:
             self._handle_trade_event(tag=tag, payload=payload)
 
     def _handle_business_event(self, tag: str, payload: dict[str, Any]) -> None:
+        if tag == "shop.review-stats.changed":
+            self._sync_related_shop(SearchIndexer(settings=self.settings), payload["shopId"])
+            return
         if tag not in {"review.created", "review.hidden"}:
             # ACK legacy stock events without writing trading facts back into search.
             logger.info("skip_unsupported_business_search_event tag=%s", tag)
@@ -90,9 +94,13 @@ class EsSyncConsumer:
         if tag != "search.document.changed":
             logger.info("skip_unsupported_trade_search_event tag=%s", tag)
             return
+        scope = str(payload.get("scope"))
+        if scope in LEGACY_PROMOTION_SEARCH_SCOPES and not self.settings.legacy_promotion_indexes_enabled:
+            logger.info("skip_disabled_promotion_search_event scope=%s", scope)
+            return
         entity_type = payload.get("entityType")
         result = SearchIndexer(settings=self.settings).sync_document(
-            scope=str(payload.get("scope")), entity_id=payload.get("entityId"),
+            scope=scope, entity_id=payload.get("entityId"),
             entity_type=None if entity_type is None else str(entity_type),
             action=str(payload.get("action") or "UPSERT"),
         )

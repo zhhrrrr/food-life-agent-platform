@@ -1,9 +1,10 @@
 from app.core.config import Settings
 
-MYSQL_SEARCH_SCOPES = ("shops", "packages", "reviews", "activities", "coupons")
+RECOMMEND_SEARCH_SCOPES = ("shops", "packages", "reviews")
+LEGACY_PROMOTION_SEARCH_SCOPES = ("activities", "coupons")
+MYSQL_SEARCH_SCOPES = RECOMMEND_SEARCH_SCOPES + LEGACY_PROMOTION_SEARCH_SCOPES
 DOCUMENT_SEARCH_SCOPES = ("rules",)
 SEARCH_SCOPES = MYSQL_SEARCH_SCOPES + DOCUMENT_SEARCH_SCOPES
-RECOMMEND_SEARCH_SCOPES = MYSQL_SEARCH_SCOPES
 
 
 def recommend_scopes_for_capabilities(
@@ -14,9 +15,9 @@ def recommend_scopes_for_capabilities(
 
     scopes_by_capability = {
         "shop_recommendation": ("shops", "packages", "reviews"),
-        "package_recommendation": ("packages", "shops", "activities", "coupons"),
+        "package_recommendation": ("packages", "shops"),
         "cuisine_filter": ("shops", "packages", "reviews"),
-        "budget_filter": ("packages", "shops", "activities", "coupons"),
+        "budget_filter": ("packages", "shops"),
         "scene_recommendation": ("shops", "packages", "reviews"),
         "review_semantic_search": ("reviews", "shops"),
         "shop_comparison": ("shops", "packages", "reviews"),

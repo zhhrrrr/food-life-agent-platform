@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from html import escape
 from typing import Any
 
-from app.search.schemas import Reference, SearchHit
+from app.search.schemas import Reference, SearchDocument, SearchHit
 
 _METADATA_FIELDS_BY_ID_PREFIX = {
     "shop-": (
@@ -15,6 +15,8 @@ _METADATA_FIELDS_BY_ID_PREFIX = {
         "avgPrice",
         "score",
         "openHours",
+        "factSource",
+        "factStatus",
     ),
     "package-": (
         "packageId",
@@ -162,7 +164,7 @@ def build_template_answer(
     return "\n".join(lines)
 
 
-def public_metadata(hit: SearchHit) -> dict[str, Any]:
+def public_metadata(hit: SearchHit | SearchDocument) -> dict[str, Any]:
     fields = next(
         (
             allowed
@@ -171,8 +173,11 @@ def public_metadata(hit: SearchHit) -> dict[str, Any]:
         ),
         (),
     )
-    if hit.id.startswith("package-") and hit.metadata.get("factSource") == "business_api":
-        fields = (*fields, "stock", "sold", "shopSold")
+    if hit.metadata.get("factSource") == "business_api":
+        if hit.id.startswith("package-"):
+            fields = (*fields, "stock", "sold", "shopSold", "score", "area", "avgPrice")
+        elif hit.id.startswith("shop-"):
+            fields = (*fields, "sold", "shopSold")
     return {
         field: _display_value(field, hit.metadata[field])
         for field in fields

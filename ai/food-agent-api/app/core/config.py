@@ -34,6 +34,7 @@ class Settings(BaseModel):
     semantic_router_enabled: bool = False
     embedding_provider: str = "openai"
     embedding_model: str = "text-embedding-3-small"
+    embedding_revision: str = ""
     embedding_api_key: str = ""
     embedding_base_url: str = ""
     embedding_timeout_seconds: float = Field(default=10.0, gt=0)
@@ -94,6 +95,7 @@ class Settings(BaseModel):
     es_index_review: str = "food_review_index"
     es_index_activity: str = "food_activity_index"
     es_index_coupon: str = "food_coupon_index"
+    legacy_promotion_indexes_enabled: bool = False
     es_number_of_shards: int = Field(default=1, ge=1)
     es_number_of_replicas: int = Field(default=0, ge=0)
     es_bulk_chunk_size: int = Field(default=200, ge=1, le=1000)
@@ -254,6 +256,11 @@ def get_settings() -> Settings:
             dotenv_values,
             "EMBEDDING_MODEL",
             defaults.embedding_model,
+        ),
+        embedding_revision=_get_value(
+            dotenv_values,
+            "EMBEDDING_REVISION",
+            defaults.embedding_revision,
         ),
         embedding_api_key=_get_value(
             dotenv_values,
@@ -449,6 +456,12 @@ def get_settings() -> Settings:
             defaults.es_index_activity,
         ),
         es_index_coupon=_get_value(dotenv_values, "ES_INDEX_COUPON", defaults.es_index_coupon),
+        legacy_promotion_indexes_enabled=_get_value(
+            dotenv_values,
+            "LEGACY_PROMOTION_INDEXES_ENABLED",
+            str(defaults.legacy_promotion_indexes_enabled),
+        ).lower()
+        in {"1", "true", "yes", "on"},
         es_number_of_shards=int(
             _get_value(
                 dotenv_values,

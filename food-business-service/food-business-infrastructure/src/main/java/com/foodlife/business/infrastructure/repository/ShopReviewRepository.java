@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.foodlife.business.domain.event.BusinessMqTopics;
+import com.foodlife.business.domain.event.IBusinessEventPublisher;
 import com.foodlife.business.domain.review.model.ShopReviewEntity;
 import com.foodlife.business.domain.review.repository.IShopReviewRepository;
 import com.foodlife.business.infrastructure.dao.IBusinessConsumedMessageMapper;
@@ -18,6 +19,7 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 @Repository
@@ -27,15 +29,18 @@ public class ShopReviewRepository implements IShopReviewRepository {
     private final IShopMapper shopMapper;
     private final IBusinessConsumedMessageMapper consumedMessageMapper;
     private final BusinessCacheSupport cacheSupport;
+    private final IBusinessEventPublisher businessEventPublisher;
 
     public ShopReviewRepository(IShopReviewMapper shopReviewMapper,
                                 IShopMapper shopMapper,
                                 IBusinessConsumedMessageMapper consumedMessageMapper,
-                                BusinessCacheSupport cacheSupport) {
+                                BusinessCacheSupport cacheSupport,
+                                IBusinessEventPublisher businessEventPublisher) {
         this.shopReviewMapper = shopReviewMapper;
         this.shopMapper = shopMapper;
         this.consumedMessageMapper = consumedMessageMapper;
         this.cacheSupport = cacheSupport;
+        this.businessEventPublisher = businessEventPublisher;
     }
 
     @Override
@@ -111,6 +116,10 @@ public class ShopReviewRepository implements IShopReviewRepository {
         }
         evictShopCache(review.getShopId());
         markConsumedSuccess(idempotentMessageId);
+        businessEventPublisher.publish(BusinessMqTopics.SHOP_REVIEW_TOPIC,
+                BusinessMqTopics.SHOP_REVIEW_STATS_CHANGED,
+                reviewNo,
+                Map.of("shopId", review.getShopId()));
         return true;
     }
 

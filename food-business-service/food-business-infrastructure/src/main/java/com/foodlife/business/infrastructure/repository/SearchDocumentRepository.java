@@ -60,6 +60,7 @@ public class SearchDocumentRepository implements ISearchDocumentRepository {
         Map<Long, ShopPO> shopMap = listShopMap();
         return mealPackageMapper.selectList(new LambdaQueryWrapper<MealPackagePO>()
                         .eq(MealPackagePO::getStatus, 1)
+                        .inSql(MealPackagePO::getShopId, "select id from shop where status = 1")
                         .orderByAsc(MealPackagePO::getId)
                         .last(limitClause(limit, offset)))
                 .stream()

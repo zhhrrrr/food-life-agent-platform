@@ -43,6 +43,14 @@ npm ci
 npm run dev
 ```
 
+## 搜索索引维护
+
+推荐 Agent 根据请求选择 SQL、语义检索或两者结合。全平台价格、评分和销量由 MySQL 排名后分页。店铺、套餐和评价索引用于语义推荐。优惠券、拼团和秒杀的交易查询从 Java 服务读取实时数据。详见 [推荐检索架构及流程图](docs/retrieval-architecture.md) 和 [检索部署、迁移与验收](docs/retrieval-deployment.md)。
+
+`LEGACY_PROMOTION_INDEXES_ENABLED` 默认为 `false`。此时，索引重建和对账默认处理 `shops`、`packages`、`reviews` 和 `rules`。管理接口收到包含 `activities` 或 `coupons` 的显式请求时返回 `INDEX_SCOPE_INVALID`。启用搜索同步消费者时，历史活动和优惠券消息会正常确认，现有 Elasticsearch 索引、Milvus 集合及别名会保留。
+
+恢复旧索引维护时，将此变量设为 `true` 并重启 Agent。可通过 `POST /api/agent/indexes/rebuild` 从 Java 导出重建 `activities` 和 `coupons`，补齐停用期间的变更。此开关仅控制索引维护。若需恢复旧版推荐对这些索引的查询，需要同时回退 Agent 版本。
+
 ## 验证
 
 安装网页端和 Agent 依赖后，在仓库根目录运行架构检查、Java 测试、前端构建与测试、Python 测试。

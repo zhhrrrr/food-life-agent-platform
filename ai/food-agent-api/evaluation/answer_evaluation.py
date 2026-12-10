@@ -65,6 +65,10 @@ def _cited_context(result: dict) -> list[dict]:
     return cited
 
 
+def _has_verified_business_facts(metadata: dict) -> bool:
+    return metadata.get("factSource") == "business_api" and metadata.get("factStatus") == "success"
+
+
 def _recommendation_facts(answer: str, cited: list[dict]) -> bool:
     """Check a named option and explicit labelled numeric claims against its facts.
 
@@ -86,7 +90,7 @@ def _recommendation_facts(answer: str, cited: list[dict]) -> bool:
         for item in named:
             metadata = item.get("metadata", {})
             if (field in {"stock", "sold", "price"} and item.get("id", "").startswith("package-")
-                    and (metadata.get("factSource") != "business_api" or metadata.get("factStatus") != "success")):
+                    and not _has_verified_business_facts(metadata)):
                 continue
             raw = metadata.get(field)
             if raw is not None:
@@ -188,8 +192,15 @@ class _ObservedRetriever:
         self.retriever, self.evidence = retriever, evidence
 
     def retrieve(self, *args, **kwargs):
+        return self._retrieve(self.retriever.retrieve, *args, **kwargs)
+
+    def retrieve_scoped(self, *args, **kwargs):
+        self.evidence["scoped"] = True
+        return self._retrieve(self.retriever.retrieve_scoped, *args, **kwargs)
+
+    def _retrieve(self, retrieve, *args, **kwargs):
         self.evidence["calls"] += 1
-        result = self.retriever.retrieve(*args, **kwargs)
+        result = retrieve(*args, **kwargs)
         self.evidence.update(completed=True, mode=result.mode, hit_count=len(result.hits), candidate_counts=result.candidate_counts)
         return result
 
@@ -226,6 +237,9 @@ def _execute_chain(inputs: dict, settings: Settings) -> dict:
         chain = chain_type(settings=settings, retriever=retriever, chat_model=model)
         if inputs["agent"] == "recommend":
             chain.package_enricher.executor = _ObservedToolExecutor(chain.package_enricher.executor, observation["tools"])
+            chain.discovery_reader.executor = _ObservedToolExecutor(
+                chain.discovery_reader.executor, observation["tools"],
+            )
         result = chain.run(inputs["message"], session_history=[SessionTurn.model_validate(turn) for turn in inputs.get("history", [])],
                            memory_context=inputs.get("memory_context", {}))
         observation["result"] = result.model_dump(mode="json")
@@ -244,6 +258,10 @@ def _safe_evidence(case: dict, observation: dict, settings: Settings) -> dict:
             answer = answer.replace(identifier, "[reference]")
     rubric = case["rubric"]
     contexts = result.get("context", [])
+    verified_fact_ids = {
+        fact["id"] for fact in result.get("facts", [])
+        if "id" in fact and _has_verified_business_facts(fact.get("data", {}))
+    }
     evidence = {
         "answer": answer,
         "references": [{key: ref[key] for key in ("title", "source") if key in ref} for ref in result.get("references", [])],
@@ -258,12 +276,20 @@ def _safe_evidence(case: dict, observation: dict, settings: Settings) -> dict:
         "authority_title": rubric.get("authority_title"),
         "authority_content_sha256": hashlib.sha256(rubric["authority_content"].encode()).hexdigest() if rubric.get("authority_content") else None,
         "context_count": len(contexts),
-        "business_facts_verified": sum(item.get("metadata", {}).get("factSource") == "business_api"
-                                       and item.get("metadata", {}).get("factStatus") == "success" for item in contexts),
+        "business_facts_verified": sum(
+            item.get("id") in verified_fact_ids or _has_verified_business_facts(item.get("metadata", {}))
+            for item in contexts
+        ),
         "cost_available": False,
         "scoring_method": "frozen_required_and_forbidden_patterns_plus_authority_content_or_candidate_facts",
         "quality_limit": "Pattern checks are not complete semantic entailment or a subjective quality rating.",
     }
+    if result.get("query_mode") in {"structured", "semantic", "hybrid"}:
+        evidence["query_mode"] = result["query_mode"]
+    page = result.get("structured_page")
+    if isinstance(page, dict) and page:
+        fields = ("entity", "sort", "total", "page", "page_size")
+        evidence["structured_page"] = {field: page[field] for field in fields if field in page}
     secrets = tuple(str(value) for key, value in settings.model_dump().items()
                     if re.search(r"key|secret|token|password", key, re.IGNORECASE) and isinstance(value, str) and value)
     return redact(evidence, secrets=secrets)
