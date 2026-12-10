@@ -1,4 +1,5 @@
 from collections import Counter
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -11,7 +12,7 @@ from app.graph.route_examples import (
     ROUTE_EXAMPLES,
     validate_route_examples,
 )
-from app.graph.semantic_router import SemanticRouter
+from app.graph.semantic_router import SemanticRouteMatch, SemanticRouter
 from app.llm.chat_model import ZHIPU_OPENAI_COMPATIBLE_BASE_URL, build_chat_model
 from app.llm.embedding_model import (
     SILICONFLOW_OPENAI_COMPATIBLE_BASE_URL,
@@ -21,6 +22,7 @@ from app.llm.embedding_model import (
 from app.main import app
 from app.memory.session_memory import SessionContext, SessionMemoryService, SessionTurn
 from app.orchestration.models import PlanDraft
+from app.orchestration.plan_templates import PLAN_TEMPLATES, TaskTemplate
 from app.orchestration.planner import DynamicPlanner
 from app.orchestration.registry import CapabilitySpec
 from app.orchestration.service import OrchestrationService
@@ -146,10 +148,80 @@ def test_high_confidence_semantic_route_bypasses_llm_and_uses_session_context(mo
     second = planner.plan("还有优惠券吗", history=history)
 
     assert first.source == second.source == "semantic"
+    assert "trade plan template" in first.reason
     assert first.confidence == 1.0
     assert [task.capability for task in first.tasks] == ["trade.query"]
     assert "查询套餐12的价格" in embeddings.queries[0]
     assert embeddings.document_calls == 1 and llm_calls == []
+
+
+def test_semantic_planner_instantiates_predefined_nodes_and_dependencies(monkeypatch):
+    embeddings = FakeEmbeddingModel([1.0, 0.0, 0.0])
+    monkeypatch.setattr("app.graph.semantic_router.build_embedding_model", lambda settings: embeddings)
+    template = replace(PLAN_TEMPLATES["recommend"], tasks=(
+        TaskTemplate("candidates", "recommend", "recommend.run"),
+        TaskTemplate("review", "recommend", "recommend.run", ("candidates",)),
+    ))
+    monkeypatch.setitem(PLAN_TEMPLATES, "recommend", template)
+    planner = DynamicPlanner(Settings(semantic_router_enabled=True))
+
+    first = planner.plan("推荐人均80元以内的双人餐")
+    assert first.source == "semantic"
+    assert [task.id for task in first.tasks] == ["candidates", "review"]
+    assert first.tasks[1].depends_on == ["candidates"]
+    assert all(task.objective == "推荐人均80元以内的双人餐" for task in first.tasks)
+
+    first.tasks[1].depends_on.clear()
+    second = planner.plan("推荐人均100元以内的双人餐")
+    assert second.run_id != first.run_id
+    assert second.tasks[1].objective == "推荐人均100元以内的双人餐"
+    assert second.tasks[1].depends_on == ["candidates"]
+
+
+@pytest.mark.parametrize("template_tasks", [
+    None,
+    (TaskTemplate("first", "recommend", "recommend.run", ("second",)),
+     TaskTemplate("second", "recommend", "recommend.run", ("first",))),
+    (TaskTemplate("unapproved", "trade", "trade.workflow"),),
+])
+def test_missing_or_unsafe_template_falls_back_to_llm(monkeypatch, template_tasks):
+    embeddings = FakeEmbeddingModel([1.0, 0.0, 0.0])
+    monkeypatch.setattr("app.graph.semantic_router.build_embedding_model", lambda settings: embeddings)
+    if template_tasks is None:
+        monkeypatch.delitem(PLAN_TEMPLATES, "recommend")
+    else:
+        template = replace(PLAN_TEMPLATES["recommend"], tasks=template_tasks)
+        monkeypatch.setitem(PLAN_TEMPLATES, "recommend", template)
+
+    def llm(**kwargs):
+        return PlanDraft.model_validate({"tasks": [
+            {"id": "fallback", "agent": "recommend", "capability": "recommend.run"},
+        ]})
+
+    monkeypatch.setattr("app.orchestration.planner.invoke_structured_output", llm)
+    plan = DynamicPlanner(Settings(semantic_router_enabled=True, llm_router_enabled=True)).plan("推荐一家川菜馆")
+
+    assert plan.source == "llm"
+    assert [task.id for task in plan.tasks] == ["fallback"]
+
+
+def test_semantic_capability_without_a_registered_template_falls_back_to_llm(monkeypatch):
+    def match(*args, **kwargs):
+        return SemanticRouteMatch(intent="recommend", score=0.95, margin=0.30,
+                                  matched_example="推荐一家店", matched_capability="unregistered_read",
+                                  accepted=True)
+
+    def llm(**kwargs):
+        return PlanDraft.model_validate({"tasks": [
+            {"id": "fallback", "agent": "recommend", "capability": "recommend.run"},
+        ]})
+
+    monkeypatch.setattr(SemanticRouter, "match", match)
+    monkeypatch.setattr("app.orchestration.planner.invoke_structured_output", llm)
+    plan = DynamicPlanner(Settings(semantic_router_enabled=True, llm_router_enabled=True)).plan("推荐一家川菜馆")
+
+    assert plan.source == "llm"
+    assert [task.id for task in plan.tasks] == ["fallback"]
 
 
 @pytest.mark.parametrize("query_vector", [[1.0, 1.0, 1.0], [1.0, 1.0, 0.0]])
@@ -244,6 +316,33 @@ def test_semantic_match_reaches_dag_with_grounded_trade_parameters(tmp_path, mon
         assert result["router_source"] == "semantic"
         assert result["execution_status"] == "completed"
         assert result["response"] == "已查询支付状态"
+        snapshot = service.graph.get_state(service.config("7", result["run_id"], "s"))
+        assert "trade plan template" in snapshot.values["plan"]["reason"]
+    finally:
+        service.close()
+
+
+def test_semantic_recommendation_uses_template_with_resolved_reference_and_current_budget(tmp_path, monkeypatch):
+    embeddings = FakeEmbeddingModel([1.0, 0.0, 0.0])
+    monkeypatch.setattr("app.graph.semantic_router.build_embedding_model", lambda settings: embeddings)
+    settings = Settings(semantic_router_enabled=True, orchestration_checkpoint_path=str(tmp_path / "template.sqlite"))
+    message = "推荐这家店人均80元以内的双人套餐"
+    history = [SessionTurn(user="推荐一家餐厅", assistant="餐厅A，商家ID：7", intent="recommend")]
+
+    def recommend(state):
+        assert state["message"].startswith(message)
+        assert "商家ID：7" in state["message"]
+        return {"response": "已处理推荐"}
+
+    service = OrchestrationService(settings, registry={"recommend.run": CapabilitySpec("recommend", recommend)})
+    try:
+        result = service.turn(user_id="7", session_id="s", authorization="", request_id="r",
+                              message=message, session_history=history)
+        assert result["router_source"] == "semantic"
+        assert result["execution_status"] == "completed"
+        snapshot = service.graph.get_state(service.config("7", result["run_id"], "s"))
+        assert snapshot.values["resolved_entities"] == {"shop": "7"}
+        assert "recommend plan template" in snapshot.values["plan"]["reason"]
     finally:
         service.close()
 

@@ -27,6 +27,7 @@ from app.orchestration.models import (
     TRADE_WORKFLOW_CAPABILITIES,
     TaskResult,
 )
+from app.orchestration.plan_templates import instantiate_plan_template
 from app.orchestration.registry import DEFAULT_CAPABILITY
 from app.orchestration.validator import (
     PlanValidationError,
@@ -138,6 +139,7 @@ class DynamicPlanner:
         )
         self.chat_model = chat_model
         self.semantic_router = SemanticRouter(self.settings)
+        self.rule_settings = self.settings.model_copy(update={"llm_router_enabled": False})
 
     @traceable(name="planner.plan", process_inputs=trace_inputs, process_outputs=redact)
     def plan(
@@ -210,7 +212,7 @@ class DynamicPlanner:
             return None
         try:
             match = self.semantic_router.match(message, history)
-            if match is None or not match.accepted or match.matched_capability in {"order_preview", "transaction_action"}:
+            if match is None or not match.accepted:
                 return None
             # Similarity predicts one intent. Explicit signals of a different domain
             # require the planner to preserve all requested steps.
@@ -218,13 +220,18 @@ class DynamicPlanner:
             if domains and domains != {match.intent}:
                 return None
 
-            candidate = _single_plan(
-                message, match.intent, match.score, "semantic intent met similarity and margin thresholds", "semantic",
-            )
+            trade_query = None
             if match.intent == "trade":
-                candidate = _include_trade_workflow(candidate, message)
-            if (len(candidate.tasks) != 1 or candidate.tasks[0].agent != match.intent
-                    or candidate.tasks[0].capability in TRADE_WORKFLOW_CAPABILITIES):
+                trade_intent = parse_intent(message, {}, self.rule_settings)
+                if trade_intent.action not in {"unknown", "query"} or _is_trade_policy_only(message, trade_intent):
+                    return None
+                if _requires_typed_trade_query(trade_intent):
+                    trade_query = trade_intent
+
+            candidate = instantiate_plan_template(
+                match.intent, match.matched_capability, message, match.score, trade_query=trade_query,
+            )
+            if candidate is None:
                 return None
             _validate_grounded_ids(candidate, message, history)
             return validate_plan(candidate, max_tasks=self.settings.orchestration_max_tasks,
@@ -410,12 +417,22 @@ def _single_plan(
     )
 
 
+def _is_trade_policy_only(message: str, intent: TradeIntent) -> bool:
+    policy_question = any(word in message for word in ("规则", "条件", "流程", "如何", "怎么", "能否", "可以吗", "是什么意思"))
+    explicit_request = bool(re.search(r"(?:帮我|我要|请|给我).*(?:下单|买|开团|参团|支付|取消|退款)|(?:然后|再|合适就).*(?:下单|购买|退款|取消)", message))
+    return policy_question and not explicit_request and intent.action != "advise"
+
+
+def _requires_typed_trade_query(intent: TradeIntent) -> bool:
+    return intent.action == "query" and (
+        intent.query_kind != "orders" or intent.request_no is not None or intent.pay_order_no is not None
+    )
+
+
 def _include_trade_workflow(plan: ExecutionPlan, message: str) -> ExecutionPlan:
     """Preserve cooperative reads; attach a controlled transaction, never a write tool."""
     rule_intent = parse_intent(message, {}, Settings(llm_router_enabled=False))
-    policy_question = any(word in message for word in ("规则", "条件", "流程", "如何", "怎么", "能否", "可以吗", "是什么意思"))
-    explicit_request = bool(re.search(r"(?:帮我|我要|请|给我).*(?:下单|买|开团|参团|支付|取消|退款)|(?:然后|再|合适就).*(?:下单|购买|退款|取消)", message))
-    policy_only = policy_question and not explicit_request and rule_intent.action != "advise"
+    policy_only = _is_trade_policy_only(message, rule_intent)
     wants_write = rule_intent.action in {"create", "pay", "cancel", "refund", "sync_payment"} and not policy_only
     wants_advice = rule_intent.action == "advise" or any(x in message for x in ("比较普通", "比较购买", "怎么买", "哪种购买", "哪个划算", "怎么选", "普通还是", "拼团还是", "秒杀还是"))
     tasks = list(plan.tasks)
@@ -427,7 +444,7 @@ def _include_trade_workflow(plan: ExecutionPlan, message: str) -> ExecutionPlan:
             tasks.append(AgentTask(id="support_policy", agent="support", capability="support.run", objective=message))
         tasks = [t for t in tasks if t.agent != "general"]
         return plan.model_copy(update={"tasks": tasks})
-    if rule_intent.action == "query" and (rule_intent.query_kind != "orders" or rule_intent.request_no or rule_intent.pay_order_no):
+    if _requires_typed_trade_query(rule_intent):
         tasks = [t for t in tasks if t.agent not in {"general", "trade"}]
         tasks.append(AgentTask(id="trade_lookup", agent="trade", capability="trade.query", objective=message, trade_intent=rule_intent))
         return plan.model_copy(update={"tasks": tasks})
