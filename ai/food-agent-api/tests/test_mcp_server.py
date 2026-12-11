@@ -178,11 +178,17 @@ def test_mcp_http_still_enforces_allowed_hosts():
 def test_new_mcp_tools_use_existing_java_rest_handlers(monkeypatch, name, arguments, path, query):
     requests = []
 
-    def fake_get(url, *, headers, params, **kwargs):
-        requests.append((httpx.URL(url).path, headers, params or {}))
+    async def respond(request):
+        requests.append((request.url.path, request.headers["authorization"], dict(request.url.params)))
+        assert "x-mcp-internal-token" not in request.headers
         return httpx.Response(200, json={"code": "0000", "data": {"verified": True}})
 
-    monkeypatch.setattr("app.trade.gateway_client.httpx.get", fake_get)
+    def sync_get(*args, **kwargs):
+        raise AssertionError("MCP used the blocking Java gateway transport")
+
+    monkeypatch.setattr("app.trade.gateway_client.httpx.get", sync_get)
+    monkeypatch.setattr("app.trade.gateway_client._new_gateway_client",
+                        lambda _: httpx.AsyncClient(transport=httpx.MockTransport(respond)))
     with _http_client() as client:
         response = _rpc(client, "tools/call", {"name": name, "arguments": arguments},
                         headers={**HTTP_HEADERS, "authorization": "Bearer user-session"})
@@ -190,7 +196,7 @@ def test_new_mcp_tools_use_existing_java_rest_handlers(monkeypatch, name, argume
     payload = response.json()["result"]
     assert payload["isError"] is False
     assert payload["structuredContent"]["data"] == {"verified": True}
-    assert requests == [(path, {"authorization": "Bearer user-session"}, query)]
+    assert requests == [(path, "Bearer user-session", {key: str(value) for key, value in query.items()})]
 
 
 @pytest.mark.parametrize(("name", "arguments"), [
@@ -214,6 +220,8 @@ def test_mcp_http_rejects_invalid_fields_and_tools_before_network(monkeypatch, n
         pytest.fail("invalid tool reached the Java Gateway")
 
     monkeypatch.setattr("app.trade.gateway_client.httpx.get", must_not_call)
+    monkeypatch.setattr("app.trade.gateway_client._new_gateway_client",
+                        lambda _: httpx.AsyncClient(transport=httpx.MockTransport(must_not_call)))
     with _http_client() as client:
         response = _rpc(client, "tools/call", {"name": name, "arguments": arguments},
                         headers={**HTTP_HEADERS, "authorization": "Bearer user-session"})

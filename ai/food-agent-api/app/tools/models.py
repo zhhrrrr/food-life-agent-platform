@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -44,6 +44,7 @@ class ToolCall(BaseModel):
 
 
 ToolHandler = Callable[[BaseModel, ToolContext], Any]
+AsyncToolHandler = Callable[[BaseModel, ToolContext], Awaitable[Any]]
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,8 @@ class ToolSpec:
     timeout_seconds: float | None = None
     max_attempts: int | None = None
     fallback: ToolHandler | None = None
+    async_handler: AsyncToolHandler | None = None
+    blocking: bool = True
 
     def __post_init__(self):
         if self.timeout_seconds is not None and self.timeout_seconds <= 0:

@@ -1,6 +1,8 @@
 from functools import lru_cache
 from typing import Any
 
+from httpx import AsyncClient
+
 from app.core.config import Settings, get_settings
 from app.llm.transport import provider_async_client, provider_http_client
 
@@ -43,6 +45,7 @@ def build_chat_model(settings: Settings | None = None) -> Any:
         float(options["temperature"]),
         float(options["timeout"]),
         resolved_settings.model_trust_env,
+        provider_async_client(resolved_settings.model_trust_env),
     )
 
 
@@ -54,6 +57,7 @@ def _cached_chat_model(
     temperature: float,
     timeout: float,
     trust_env: bool,
+    async_client: AsyncClient,
 ) -> Any:
 
     try:
@@ -68,5 +72,5 @@ def _cached_chat_model(
         temperature=temperature,
         timeout=timeout,
         http_client=provider_http_client(trust_env),
-        http_async_client=provider_async_client(trust_env),
+        http_async_client=async_client,
     )

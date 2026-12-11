@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from inspect import Parameter, Signature
 from typing import Any
 
@@ -18,9 +19,9 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.core.config import Settings
 from app.tools.budget import tool_budgeted
 from app.tools.executor import ToolExecutor
-from app.tools.models import ToolCall, ToolContext, ToolSpec
+from app.tools.models import ToolCall, ToolContext, ToolExecution, ToolSpec
 from app.tools.trade_tools import build_trade_tool_registry
-from app.trade.gateway_client import GatewayQueryResult, TradeGatewayClient
+from app.trade.gateway_client import GatewayQueryResult, TradeGatewayClient, gateway_http_client
 
 INTERNAL_TOKEN_HEADER = "x-mcp-internal-token"
 MCP_EXPOSED_TOOL_NAMES = frozenset({
@@ -81,6 +82,23 @@ class McpTradeAdapter:
         arguments: dict[str, object],
         headers: Mapping[str, str] | None,
     ) -> dict[str, Any]:
+        call, context = self._authorize(name, arguments, headers)
+        return self._serialize(self.executor.execute([call], context)[0])
+
+    @tool_budgeted
+    async def aexecute(
+        self,
+        name: str,
+        arguments: dict[str, object],
+        headers: Mapping[str, str] | None,
+    ) -> dict[str, Any]:
+        call, context = self._authorize(name, arguments, headers)
+        executions = await self.executor.aexecute([call], context)
+        return self._serialize(executions[0])
+
+    def _authorize(
+        self, name: str, arguments: dict[str, object], headers: Mapping[str, str] | None,
+    ) -> tuple[ToolCall, ToolContext]:
         normalized_headers = {
             str(key).lower(): str(value) for key, value in (headers or {}).items()
         }
@@ -89,14 +107,13 @@ class McpTradeAdapter:
         if self.exposed_spec(name) is None:
             raise ValueError(MCP_SCOPE_ERROR)
 
-        executions = self.executor.execute(
-            [ToolCall(name=name, arguments=arguments)],
-            ToolContext(
-                authorization=normalized_headers.get("authorization", ""),
-                allowed_tool_names=MCP_EXPOSED_TOOL_NAMES,
-            ),
+        return ToolCall(name=name, arguments=arguments), ToolContext(
+            authorization=normalized_headers.get("authorization", ""),
+            allowed_tool_names=MCP_EXPOSED_TOOL_NAMES,
         )
-        execution = executions[0]
+
+    @staticmethod
+    def _serialize(execution: ToolExecution) -> dict[str, Any]:
         if not execution.succeeded:
             raise ValueError(f"tool rejected: {execution.status}")
         if not isinstance(execution.result, GatewayQueryResult):
@@ -135,9 +152,9 @@ class McpTradeServer(MCPServer):
         return await super().call_tool(name, arguments, context)
 
 
-def _wrap_tool(adapter: McpTradeAdapter, spec: ToolSpec) -> Callable[..., dict[str, Any]]:
-    def invoke(*, ctx: Context, **arguments: Any) -> dict[str, Any]:
-        return adapter.execute(spec.name, arguments, ctx.headers)
+def _wrap_tool(adapter: McpTradeAdapter, spec: ToolSpec) -> Callable[..., Awaitable[dict[str, Any]]]:
+    async def invoke(*, ctx: Context, **arguments: Any) -> dict[str, Any]:
+        return await adapter.aexecute(spec.name, arguments, ctx.headers)
 
     # add_tool derives its wrapper metadata from the same typed fields and defaults.
     parameters = [Parameter("ctx", Parameter.KEYWORD_ONLY, annotation=Context)]
@@ -197,5 +214,13 @@ def build_mcp_asgi_app(server: MCPServer, settings: Settings) -> ASGIApp:
         stateless_http=True,
         transport_security=security,
     )
+    sdk_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(application):
+        async with gateway_http_client(settings), sdk_lifespan(application) as state:
+            yield state
+
+    app.router.lifespan_context = lifespan
     app.add_middleware(McpInternalTokenMiddleware, token=settings.mcp_internal_token)
     return app

@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
+from inspect import iscoroutinefunction
 from threading import Lock
 from time import monotonic
 
@@ -67,15 +68,28 @@ def bounded_http_timeout(configured: float) -> float:
 
 def tool_budgeted(function):
     """Share one budget across all tools in a chain/transaction/MCP request."""
+    if iscoroutinefunction(function):
+        @wraps(function)
+        async def async_wrapped(self, *args, **kwargs):
+            with _budget_scope(self.settings):
+                return await function(self, *args, **kwargs)
+        return async_wrapped
+
     @wraps(function)
     def wrapped(self, *args, **kwargs):
-        current = CURRENT_TOOL_BUDGET.get()
-        if current is not None:
+        with _budget_scope(self.settings):
             return function(self, *args, **kwargs)
-        budget = ToolBudget(self.settings.tool_budget_seconds, self.settings.tool_max_invocations)
-        token = CURRENT_TOOL_BUDGET.set(budget)
-        try:
-            return function(self, *args, **kwargs)
-        finally:
-            CURRENT_TOOL_BUDGET.reset(token)
     return wrapped
+
+
+@contextmanager
+def _budget_scope(settings):
+    if CURRENT_TOOL_BUDGET.get() is not None:
+        yield
+        return
+    budget = ToolBudget(settings.tool_budget_seconds, settings.tool_max_invocations)
+    token = CURRENT_TOOL_BUDGET.set(budget)
+    try:
+        yield
+    finally:
+        CURRENT_TOOL_BUDGET.reset(token)
