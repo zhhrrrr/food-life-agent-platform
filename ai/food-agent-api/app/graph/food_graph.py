@@ -10,6 +10,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import interrupt
 
+from app.core.async_runtime import io_call, method_io, run_async_flow, run_sync_flow
 from app.memory.conversation import select_conversation
 from app.memory.entities import LABELS, explicit_ids
 from app.memory.long_term_memory import LongTermMemoryService, requests_history
@@ -85,9 +86,13 @@ def _skip_blocked_tasks(plan: ExecutionPlan, results: dict[str, TaskResult]) -> 
         remaining = [task for task in remaining if task.id not in blocked]
 
 
-def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
-    executor = ReadTaskExecutor(registry=registry, max_parallel_tasks=settings.orchestration_max_parallel_tasks)
+def build_food_graph(settings, checkpointer, *, planner, registry, adapter, asynchronous=False, executor=None):
+    executor = executor or ReadTaskExecutor(registry=registry, max_parallel_tasks=settings.orchestration_max_parallel_tasks)
     memory = LongTermMemoryService(settings)
+
+    def notify(context, name, *args):
+        callback = context[name]
+        return io_call(callback, callback if asynchronous else None, *args)
 
     def is_read(task):
         return task.capability not in TRADE_WORKFLOW_CAPABILITIES and registry[task.capability].execution == "read"
@@ -103,10 +108,10 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
             message = command + "\n补充：" + reply.get("message", "")
             selection = select_conversation(message, _session_history(state))
         planning_message = selection.resolve_message(message) + review_content
-        profile = memory.load_profile(state["user_id"], runtime.context["authorization"])
+        profile = yield method_io(memory, "load_profile", state["user_id"], runtime.context["authorization"])
         planning_context = {"profile": profile} if profile else {}
-        plan = planner.plan(planning_message, history=selection.history, **planning_context).model_copy(
-            update={"run_id": state["run_id"]})
+        plan = yield method_io(planner, "plan", planning_message, history=selection.history, **planning_context)
+        plan = plan.model_copy(update={"run_id": state["run_id"]})
         tasks = []
         for task in plan.tasks:
             objective = task.objective
@@ -129,7 +134,7 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
         validate_plan(plan, max_tasks=settings.orchestration_max_tasks, max_depth=settings.orchestration_max_depth)
         if any(not is_read(task) for task in plan.tasks) and not runtime.context["authorization"]:
             raise HTTPException(401, "交易操作需要登录。")
-        runtime.context["emit"]("plan_ready", {"tasks": [{"id": t.id, "agent": t.agent, "capability": t.capability, "depends_on": t.depends_on} for t in plan.tasks]})
+        yield notify(runtime.context, "emit", "plan_ready", {"tasks": [{"id": t.id, "agent": t.agent, "capability": t.capability, "depends_on": t.depends_on} for t in plan.tasks]})
         return {"plan": plan.model_dump(), "results": {}, "resolved_intents": {}, "replan_count": 0, "replan_attempts": 0,
                 "user_profile": profile, "waiting": {}, "phase": "more",
                 "session_history": [t.model_dump() for t in selection.history],
@@ -141,24 +146,24 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
         user_id, authorization = state["user_id"], runtime.context["authorization"]
         profile = state.get("user_profile")
         if profile is None:  # Runs checkpointed before profiles were loaded at planning time.
-            profile = memory.load_profile(user_id, authorization)
+            profile = yield method_io(memory, "load_profile", user_id, authorization)
         completed = state.get("results", {})
         history_requested = requests_history(state.get("planning_message", state["message"]))
-        contexts = {
-            task.id: context
-            for task in plan.tasks
-            if task.id not in completed and is_read(task)
-            if (context := memory.context_for_task(
-                task.agent, task.objective, user_id, authorization, profile=profile,
-                historical_request=history_requested and (len(plan.tasks) == 1 or requests_history(task.objective)),
-            ))
-        }
+        contexts = {}
+        for task in plan.tasks:
+            if task.id in completed or not is_read(task):
+                continue
+            context = yield method_io(memory, "context_for_task", task.agent, task.objective, user_id,
+                                      authorization, profile=profile, historical_request=history_requested and (
+                                          len(plan.tasks) == 1 or requests_history(task.objective)))
+            if context:
+                contexts[task.id] = context
         return {"user_profile": profile, "task_memory_context": contexts}
 
     def schedule(state, runtime: Runtime[FoodAgentRuntime]):
         ctx = runtime.context
-        ctx["lease_check"]()
-        if ctx["paused"]():
+        yield notify(ctx, "lease_check")
+        if (yield notify(ctx, "paused")):
             return {"waiting": {"type": "paused", "message": "协作任务已暂停，可恢复原运行。"}, "phase": "wait"}
         if "task_memory_context" not in state:
             return {"phase": "memory"}
@@ -184,16 +189,16 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
             prepared.append(task)
         if prepared:
             for task in prepared:
-                ctx["emit"]("task_started", {"task_id": task.id, "agent": task.agent})
-            wave.update(executor.execute_wave(prepared, results, authorization=ctx["authorization"],
+                yield notify(ctx, "emit", "task_started", {"task_id": task.id, "agent": task.agent})
+            wave.update((yield method_io(executor, "execute_wave", prepared, results, authorization=ctx["authorization"],
                     session_history=_session_history(state), memory_context_by_task=state["task_memory_context"],
                     user_message=state.get("planning_message", state["message"]),
                     split_recommendations=sum(task.agent == "recommend" for task in plan.tasks) > 1,
-                    run_id=state["run_id"]))
+                    run_id=state["run_id"])))
         if wave:
             results.update(wave)
             for result in wave.values():
-                ctx["emit"]("task_finished", {"task_id": result.task_id, "status": result.status})
+                yield notify(ctx, "emit", "task_finished", {"task_id": result.task_id, "status": result.status})
             return {"results": {k: v.model_dump() for k, v in results.items()}, "phase": "more", "waiting": {}}
         if waiting:
             return {"results": {k: v.model_dump() for k, v in results.items()}, "waiting": waiting, "phase": "wait"}
@@ -202,10 +207,10 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
             task, selection = adapter.prepare(workflows[0], results, state.get("resolved_intents", {}))
             if selection:
                 return {"results": {k: v.model_dump() for k, v in results.items()}, "waiting": selection, "phase": "wait"}
-            ctx["lease_check"]()
-            child = adapter.start(task, user_id=state["user_id"], authorization=ctx["authorization"], session_id=state["session_id"], run_id=state["run_id"])
+            yield notify(ctx, "lease_check")
+            child = yield method_io(adapter, "start", task, user_id=state["user_id"], authorization=ctx["authorization"], session_id=state["session_id"], run_id=state["run_id"])
             results[task.id] = adapter.result(task, child)
-            ctx["emit"]("trade_state", {"task_id": task.id, "status": child["status"]})
+            yield notify(ctx, "emit", "trade_state", {"task_id": task.id, "status": child["status"]})
             return {"results": {k: v.model_dump() for k, v in results.items()}, "phase": "more", "waiting": {}}
         pending = next((r for r in results.values() if r.status in {"waiting_input", "waiting_external"}), None)
         if pending:
@@ -222,11 +227,11 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
 
     def replan_node(state, runtime: Runtime[FoodAgentRuntime]):
         ctx = runtime.context
-        ctx["lease_check"]()
+        yield notify(ctx, "lease_check")
         plan = ExecutionPlan.model_validate(state["plan"])
         results = {k: TaskResult.model_validate(v) for k, v in state["results"].items()}
         try:
-            revised = planner.replan(plan, list(results.values()))
+            revised = yield method_io(planner, "replan", plan, list(results.values()))
             if revised is None:
                 return {"phase": "end"}
             revised = ExecutionPlan.model_validate(revised.model_dump())
@@ -238,10 +243,10 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
             _validate_completed_tasks_unchanged(plan, revised, results)
         except Exception as exc:  # noqa: BLE001 - recovery must preserve settled results on failure
             logger.warning("agent_replan_rejected revision=%s error=%s", plan.revision + 1, type(exc).__name__)
-            ctx["emit"]("replan_rejected", {"revision": plan.revision + 1})
+            yield notify(ctx, "emit", "replan_rejected", {"revision": plan.revision + 1})
             return {"phase": "end"}
-        ctx["lease_check"]()
-        ctx["emit"]("replanned", {"revision": revised.revision})
+        yield notify(ctx, "lease_check")
+        yield notify(ctx, "emit", "replanned", {"revision": revised.revision})
         return {"plan": revised.model_dump(),
                 "results": {k: v.model_dump() for k, v in results.items() if v.status == "succeeded"},
                 "replan_count": state.get("replan_count", 0) + 1, "phase": "memory"}
@@ -257,20 +262,30 @@ def build_food_graph(settings, checkpointer, *, planner, registry, adapter):
             resolved[waiting["task_id"]] = adapter.select(waiting, reply.get("message", ""))
             return {**resumed, "resolved_intents": resolved}
         task = next(t for t in ExecutionPlan.model_validate(state["plan"]).tasks if t.id == waiting["task_id"])
-        child = adapter.resume(waiting["trade"], user_id=state["user_id"], authorization=runtime.context["authorization"],
-                 session_id=state["session_id"], request_id=runtime.context["request_id"], reply=reply)
+        child = yield method_io(adapter, "resume", waiting["trade"], user_id=state["user_id"], authorization=runtime.context["authorization"],
+                               session_id=state["session_id"], request_id=runtime.context["request_id"], reply=reply)
         results = dict(state["results"])
         results[task.id] = adapter.result(task, child).model_dump()
-        runtime.context["emit"]("trade_state", {"task_id": task.id, "status": child["status"]})
+        yield notify(runtime.context, "emit", "trade_state", {"task_id": task.id, "status": child["status"]})
         return {**resumed, "results": results}
 
     def compose(state):
         return {"output": execution_view(state)}
 
+    def graph_node(flow):
+        if asynchronous:
+            async def node(state, runtime: Runtime[FoodAgentRuntime]):
+                return await run_async_flow(flow(state, runtime))
+        else:
+            def node(state, runtime: Runtime[FoodAgentRuntime]):
+                return run_sync_flow(flow(state, runtime))
+        return node
+
     graph = StateGraph(FoodAgentState, context_schema=FoodAgentRuntime)
     for name, node in [("orchestrator", plan_node), ("memory", memory_node), ("schedule", schedule),
-                       ("replan", replan_node), ("wait", wait_node), ("compose_response", compose)]:
-        graph.add_node(name, node)
+                       ("replan", replan_node), ("wait", wait_node)]:
+        graph.add_node(name, graph_node(node))
+    graph.add_node("compose_response", compose)
     graph.add_edge(START, "orchestrator")
     graph.add_edge("orchestrator", "memory")
     graph.add_edge("memory", "schedule")

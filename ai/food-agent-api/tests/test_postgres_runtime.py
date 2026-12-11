@@ -1,5 +1,6 @@
 """Run with TEST_POSTGRES_URL against an empty, disposable database."""
 
+import asyncio
 import os
 from uuid import uuid4
 
@@ -11,6 +12,44 @@ from app.core.config import Settings
 from app.orchestration.registry import CapabilitySpec, controlled_trade_node
 from app.orchestration.service import OrchestrationService
 from app.trade.service import TradeWorkflowService
+
+
+@pytest.mark.skipif(not os.getenv("TEST_POSTGRES_URL"), reason="requires disposable PostgreSQL database")
+def test_postgres_async_parent_resumes_sync_checkpoints_and_replays_confirm_once():
+    settings = Settings(runtime_database_url=os.environ["TEST_POSTGRES_URL"], llm_router_enabled=False,
+                        long_term_memory_enabled=False, session_memory_enabled=False)
+    actions, reads = Actions(), Reads()
+    planner = FixedPlanner([workflow_task()])
+    registry = {"trade.workflow": CapabilitySpec("trade", controlled_trade_node, execution="workflow")}
+    common = {"user_id": "7", "session_id": uuid4().hex, "authorization": "fake"}
+    child = TradeWorkflowService(settings, read_client=reads, action_client=actions)
+    parent = OrchestrationService(settings, planner=planner, registry=registry, trade_service=child)
+    try:
+        pending = parent.turn(**common, message="buy", request_id="start")
+        assert pending["execution_status"] == "waiting_input"
+    finally:
+        parent.close()
+        child.close()
+
+    async def resume():
+        trade = TradeWorkflowService(settings, read_client=reads, action_client=actions, initialize=False)
+        service = OrchestrationService(settings, planner=planner, registry=registry, trade_service=trade, initialize=False)
+        try:
+            request = {**common, "run_id": pending["run_id"], "task_id": pending["interrupt"]["task_id"],
+                       "request_id": "confirm", "approved": True,
+                       "confirmation_id": pending["trade"]["interrupt"]["confirmation_id"]}
+            result = await service.aturn(**request)
+            assert result["execution_status"] == "completed"
+            assert await service.aturn(**request) == result
+            events = await service.aevents("7", pending["run_id"])
+            assert [row["data"]["request_id"] for row in events if row["event"] == "turn_finished"] == ["start", "confirm"]
+            assert len(actions.calls) == 1
+        finally:
+            await service.aclose()
+            await trade.aclose()
+
+    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+        runner.run(resume())
 
 
 @pytest.mark.skipif(

@@ -12,6 +12,7 @@ from app.api.chat import session_memory
 from app.api.indexing import router as indexing_router
 from app.api.runs import router as runs_router
 from app.api.trade import router as trade_router
+from app.core.async_runtime import run_blocking
 from app.core.config import get_settings
 from app.core.errors import (
     FoodAgentError,
@@ -22,9 +23,10 @@ from app.core.logging import configure_logging
 from app.core.metrics import HTTP_DURATION, HTTP_REQUESTS, metrics_response
 from app.core.readiness import readiness_checks
 from app.mcp.server import build_mcp_asgi_app, create_mcp_server
+from app.llm.transport import close_provider_clients
 from app.memory.delivery import get_memory_delivery
-from app.memory.session_memory import close_memory_client
-from app.orchestration.service import close_orchestration_service
+from app.memory.session_memory import close_memory_client, session_memory_cache
+from app.orchestration.service import OrchestrationService, close_orchestration_service
 from app.sync.es_reconciliation import start_es_reconciliation, stop_es_reconciliation
 from app.sync.es_sync_consumer import start_es_sync_consumer, stop_es_sync_consumer
 from app.sync.memory_sync_consumer import (
@@ -32,7 +34,8 @@ from app.sync.memory_sync_consumer import (
     stop_memory_sync_consumer,
 )
 from app.tools.runtime import close_tool_pools
-from app.trade.service import close_trade_service
+from app.trade.gateway_client import gateway_http_client
+from app.trade.service import TradeWorkflowService, close_trade_service
 
 settings = get_settings()
 configure_logging(settings.log_level)
@@ -44,31 +47,51 @@ mcp_asgi_app = (
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
-    async with AsyncExitStack() as stack:
-        if mcp_server is not None:
-            await stack.enter_async_context(mcp_server.session_manager.run())
-        start_es_sync_consumer(settings)
-        start_es_reconciliation(settings)
-        start_memory_sync_consumer(settings)
-        if settings.session_memory_enabled:
-            get_memory_delivery().start()
-        try:
+async def lifespan(application: FastAPI):
+    try:
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(gateway_http_client(settings))
+            await stack.enter_async_context(session_memory_cache(settings))
+            stack.push_async_callback(close_provider_clients)
+            stack.push_async_callback(session_memory.aclose)
+            if mcp_server is not None:
+                await stack.enter_async_context(mcp_server.session_manager.run())
+            trade = TradeWorkflowService(settings, initialize=False)
+            stack.push_async_callback(trade.aclose)
+            await trade.astart()
+            orchestration = OrchestrationService(settings, trade_service=trade, initialize=False)
+            stack.push_async_callback(orchestration.aclose)
+            await orchestration.astart()
+            application.state.trade_workflow = trade
+            application.state.orchestration = orchestration
+            if settings.session_memory_enabled:
+                orchestration.memory_delivery.astart()
+            start_es_sync_consumer(settings)
+            start_es_reconciliation(settings)
+            start_memory_sync_consumer(settings)
             yield
+    finally:
+        application.state.trade_workflow = None
+        application.state.orchestration = None
+        try:
+            await run_blocking(_close_legacy_resources, namespace="runtime-shutdown", workers=1)
         finally:
-            close_orchestration_service()
-            if get_memory_delivery.cache_info().currsize:
-                get_memory_delivery().close()
-                get_memory_delivery.cache_clear()
-            close_trade_service()
             close_tool_pools()
-            stop_memory_sync_consumer()
-            session_memory.close()
-            close_memory_client()
-            stop_es_reconciliation()
-            stop_es_sync_consumer()
-            from app.core.langsmith import close_langsmith
-            close_langsmith()
+
+
+def _close_legacy_resources():
+    close_orchestration_service()
+    if get_memory_delivery.cache_info().currsize:
+        get_memory_delivery().close()
+        get_memory_delivery.cache_clear()
+    close_trade_service()
+    stop_memory_sync_consumer()
+    session_memory.close()
+    close_memory_client()
+    stop_es_reconciliation()
+    stop_es_sync_consumer()
+    from app.core.langsmith import close_langsmith
+    close_langsmith()
 
 
 app = FastAPI(

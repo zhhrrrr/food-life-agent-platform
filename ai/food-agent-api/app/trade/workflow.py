@@ -17,10 +17,12 @@ from app.tools.models import ToolCall, ToolContext
 from app.trade.actions import ActionResult, TradeActionClient, build_action_registry, build_action_call
 from app.trade.gateway_client import TradeGatewayClient
 from app.trade.chain import query_results_payload
-from app.trade.intent import TradeIntent, missing_fields, parse_intent
+from app.trade.intent import TradeIntent, missing_fields
 from app.trade.storage import TradeStorage
 from app.trade.purchase import PurchaseReader, PurchaseFactsError, purchase_advice_summary
-from app.rag.chain_models import invoke_grounded_answer
+from app.core.async_runtime import io_call, method_io, run_async_flow, run_sync_flow
+from app.rag import chain_models
+from app.trade import intent as intent_module
 
 logger = logging.getLogger("food_agent.trade.workflow")
 
@@ -51,21 +53,26 @@ class TradeState(TypedDict, total=False):
     initial_intent: dict
 
 
-def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *, read_client=None, action_client=None, chat_model=None):
+def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *, read_client=None,
+                      action_client=None, chat_model=None, asynchronous=False):
     reads = read_client or TradeGatewayClient(settings, timeout_seconds=settings.trade_gateway_timeout_seconds)
     purchase = PurchaseReader(reads, settings)
     registry = build_action_registry(action_client or TradeActionClient(settings))
     executor = ToolExecutor(registry, max_calls=1, settings=settings)
 
-    def classify(state: TradeState):
+    def lease_io(runtime):
+        check = runtime.context["lease_check"]
+        return io_call(check, check if asynchronous else None)
+
+    def classify(state: TradeState, runtime: Runtime[TradeRuntime]):
         try:
             intent = (TradeIntent.model_validate(state["initial_intent"]) if state.get("initial_intent")
-                      else parse_intent(state["message"], {}, settings, chat_model))
+                      else (yield method_io(intent_module, "parse_intent", state["message"], {}, settings, chat_model)))
         except ValidationError:
             intent = TradeIntent()
         return {"intent": intent.model_dump(), "status": "running", "result": {}, "preview": {}, "approved": False, "tool_call": {}, "confirmation_id": "", "missing_fields": []}
 
-    def collect(state: TradeState):
+    def collect(state: TradeState, runtime: Runtime[TradeRuntime]):
         intent = TradeIntent.model_validate(state["intent"])
         missing = missing_fields(intent)
         if intent.action == "unknown":
@@ -78,7 +85,7 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
             reply = interrupt({"type": "parameters", "action": intent.action, "missing_fields": missing,
                                "message": "请补充：" + "、".join(labels[field] for field in missing)})
             try:
-                intent = parse_intent(reply["message"], intent.model_dump(), settings, chat_model)
+                intent = yield method_io(intent_module, "parse_intent", reply["message"], intent.model_dump(), settings, chat_model)
             except ValidationError:
                 return {"status": "clarification", "response": "参数格式无效，ID必须为正整数，数量为1至99，退款原因不超过255字。"}
             if intent.action == "unknown":
@@ -97,7 +104,7 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
         intent = TradeIntent.model_validate(state["intent"])
         auth = runtime.context["authorization"]
         if intent.action == "list_favorites":
-            result = purchase.read("trade_list_favorite_shops", auth)
+            result = yield method_io(purchase, "read", "trade_list_favorite_shops", auth)
             data = result.data if result.has_data and isinstance(result.data, dict) else {}
             shops = data.get("shops")
             if not isinstance(shops, list):
@@ -108,13 +115,13 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
             return {"status": "completed", "result": ActionResult(status="success", data=data).model_dump(),
                     "response": response}
         if intent.action == "query":
-            result = purchase.query(intent, auth)
+            result = yield method_io(purchase, "query", intent, auth)
             return {"status": "completed" if result.has_data else "failed", "result": result.model_dump(),
                     "response": query_results_payload([result])["response"]}
         if intent.action == "advise":
-            data = purchase.advise(intent, auth)
+            data = yield method_io(purchase, "advise", intent, auth)
             references = [fact["reference_id"] for fact in data["facts"].values() if fact.get("status") == "success" and fact.get("reference_id")]
-            answer = invoke_grounded_answer(settings=settings, chat_model=chat_model, operation="purchase_advice", logger=logger,
+            answer = yield method_io(chain_models, "invoke_grounded_answer", settings=settings, chat_model=chat_model, operation="purchase_advice", logger=logger,
                 reference_ids=references, fallback_answer=purchase_advice_summary(data), messages=[
                     ("system", "Explain the supplied purchase options in Chinese. Return JSON with answer and used_reference_ids. "
                      "Use only supplied current Java facts and the deterministic recommended option. Do not invent eligibility, prices or coupon discounts. "
@@ -124,14 +131,14 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
             return {"status": "completed", "result": ActionResult(status="success", data=data).model_dump(), "response": answer.answer.answer}
         params = intent.model_dump()
         if intent.action == "favorite_shop":
-            result = purchase.read("trade_get_shop_homepage", auth, shop_id=intent.shop_id)
+            result = yield method_io(purchase, "read", "trade_get_shop_homepage", auth, shop_id=intent.shop_id)
             shop = result.data.get("shop") if result.has_data and isinstance(result.data, dict) else None
             if not isinstance(shop, dict) or shop.get("id") != intent.shop_id:
                 return {"status": "failed", "response": result.message or "未找到要收藏的店铺。"}
             preview = {"shop_id": intent.shop_id, "shop_name": shop.get("name")}
         elif intent.action == "create":
             try:
-                preview = purchase.preview(intent, auth)
+                preview = yield method_io(purchase, "preview", intent, auth)
             except PurchaseFactsError as exc:
                 return {"status": "failed", "response": str(exc)}
             params["expected_unit_price"] = preview["unit_price_cents"]
@@ -141,8 +148,9 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
             if intent.trade_type == "GROUP_BUY":
                 params["expected_activity_id"] = preview["activity_id"]
         else:
-            result = (purchase.read("trade_get_payment", auth, pay_order_no=intent.pay_order_no) if intent.action == "sync_payment"
-                      else purchase.read("trade_get_order", auth, order_id=intent.order_id))
+            result = yield (method_io(purchase, "read", "trade_get_payment", auth, pay_order_no=intent.pay_order_no)
+                            if intent.action == "sync_payment"
+                            else method_io(purchase, "read", "trade_get_order", auth, order_id=intent.order_id))
             if not result.has_data or not isinstance(result.data, dict):
                 return {"status": "failed", "response": result.message or "未能取得实时交易数据。"}
             data = result.data
@@ -179,13 +187,13 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
                 "response": "" if approved else "已放弃本次操作。"}
 
     def execute(state: TradeState, runtime: Runtime[TradeRuntime]):
-        runtime.context["lease_check"]()
+        yield lease_io(runtime)
         call = ToolCall.model_validate(state["tool_call"])
         context = ToolContext(authorization=runtime.context["authorization"], approved_call=call,
             operation_id=state["operation_id"], allowed_tool_names=frozenset({call.name}))
 
-        def reconcile_review(intent: TradeIntent) -> ActionResult | None:
-            saved = purchase.read("trade_get_my_order_review", context.authorization, order_id=intent.order_id)
+        def reconcile_review(intent: TradeIntent):
+            saved = yield method_io(purchase, "read", "trade_get_my_order_review", context.authorization, order_id=intent.order_id)
             if saved.has_data and isinstance(saved.data, dict):
                 if (saved.data.get("orderId") == intent.order_id and saved.data.get("score") == intent.review_score
                         and saved.data.get("content") == intent.review_content):
@@ -198,10 +206,10 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
         def perform():
             intent = TradeIntent.model_validate(state["intent"])
             recovering_review = runtime.context.get("recover", False) and intent.action == "review_order"
-            if recovering_review and (existing := reconcile_review(intent)) is not None:
+            if recovering_review and (existing := (yield from reconcile_review(intent))) is not None:
                 return existing
             if runtime.context.get("recover", False) and intent.action in {"pay", "cancel", "refund"}:
-                current = purchase.read("trade_get_order", context.authorization, order_id=intent.order_id)
+                current = yield method_io(purchase, "read", "trade_get_order", context.authorization, order_id=intent.order_id)
                 if current.has_data and isinstance(current.data, dict):
                     order = current.data.get("order", current.data)
                     terminal = {"pay": {"PAID", "USED", "REFUNDED"}, "cancel": {"CANCELED"}, "refund": {"REFUNDED"}}
@@ -221,7 +229,7 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
             if not runtime.context.get("recover", False):
                 if intent.action == "create":
                     try:
-                        preview = purchase.preview(intent, context.authorization)
+                        preview = yield method_io(purchase, "preview", intent, context.authorization)
                     except PurchaseFactsError as exc:
                         return ActionResult(status="failed", message=str(exc))
                     if any(preview.get(key) != state["preview"].get(key) for key in
@@ -233,7 +241,7 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
                 elif intent.action in {"sync_payment", "favorite_shop"}:
                     pass  # The payment or shop identifier is fixed by the confirmed tool call.
                 else:
-                    fresh = purchase.read("trade_get_order", context.authorization, order_id=intent.order_id)
+                    fresh = yield method_io(purchase, "read", "trade_get_order", context.authorization, order_id=intent.order_id)
                     if not fresh.has_data or not isinstance(fresh.data, dict):
                         return ActionResult(status="failed", message="无法复核实时交易数据，请重新发起操作。")
                     order = fresh.data.get("order", fresh.data)
@@ -241,12 +249,12 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
                         return ActionResult(status="stale", message="订单状态或金额已变化，请重新预览并确认。")
                     if intent.action == "cancel" and order.get("orderStatus") == "CANCELED":
                         return ActionResult(status="success", data={"orderId": intent.order_id, "orderStatus": "CANCELED", "reconciled": True})
-            runtime.context["lease_check"]()
-            execution = executor.execute([call], context)[0]
+            yield lease_io(runtime)
+            execution = (yield method_io(executor, "execute", [call], context))[0]
             if execution.succeeded:
                 result = execution.result
                 if recovering_review and result.status == "failed" and result.message == "order already reviewed":
-                    return reconcile_review(intent) or ActionResult(status="uncertain", message="暂时无法核对评价，请稍后恢复原操作。")
+                    return (yield from reconcile_review(intent)) or ActionResult(status="uncertain", message="暂时无法核对评价，请稍后恢复原操作。")
                 return result
             if execution.status == "uncertain":
                 return ActionResult(status="uncertain", message="交易结果未确认，请恢复同一工作流核对原操作。")
@@ -254,8 +262,12 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
                 return ActionResult(status="unauthorized", message="登录或权限校验失败，请核对权限后恢复原工作流。")
             return ActionResult(status="failed", message=f"交易工具未执行成功：{execution.error_code}。")
 
-        result = storage.execute(state["operation_id"], {"user_id": state["user_id"], "name": call.name, "arguments": call.arguments},
-                                 perform, recover=runtime.context.get("recover", False))
+        identity = {"user_id": state["user_id"], "name": call.name, "arguments": call.arguments}
+        recover = runtime.context.get("recover", False)
+        result = yield io_call(
+            lambda: storage.execute(state["operation_id"], identity, lambda: run_sync_flow(perform()), recover=recover),
+            lambda: storage.aexecute(state["operation_id"], identity, lambda: run_async_flow(perform()), recover=recover),
+        )
         responses = {"create": "订单已创建，可继续发起支付宝沙箱支付。", "pay": "已生成支付宝沙箱收银台，请在收银台完成支付；支付状态以服务端查询为准。",
                      "cancel": "订单取消操作已完成。", "refund": "退款申请已由交易服务处理，请以返回的退款状态和支付渠道结果为准。",
                      "sync_payment": "已向支付宝核对支付结果，请以返回的支付状态为准。",
@@ -268,7 +280,8 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
                 "result": result.model_dump(), "response": (result.message or responses[state["intent"]["action"]]) if result.status == "success" else result.message}
 
     def await_result(state: TradeState, runtime: Runtime[TradeRuntime]):
-        result = purchase.read("trade_get_seckill_request", runtime.context["authorization"], request_no=state["result"]["data"]["requestNo"])
+        result = yield method_io(purchase, "read", "trade_get_seckill_request", runtime.context["authorization"],
+                                 request_no=state["result"]["data"]["requestNo"])
         data = result.data if result.has_data and isinstance(result.data, dict) else {}
         if data.get("requestStatus") == "SUCCESS" and data.get("orderId"):
             return {"status": "completed", "result": ActionResult(status="success", data={**state["result"]["data"], **data}).model_dump(),
@@ -280,9 +293,20 @@ def build_trade_graph(settings: Settings, checkpointer, storage: TradeStorage, *
                    "message": "秒杀请求尚未生成订单，可继续查询同一请求的结果；无需重复提交购买。" if result.has_data else "暂时无法查询秒杀结果，可稍后继续查询同一请求。"})
         return {"status": "awaiting_result"}
 
+    def graph_node(flow):
+        if asynchronous:
+            async def node(state, runtime: Runtime[TradeRuntime]):
+                return await run_async_flow(flow(state, runtime))
+        else:
+            def node(state, runtime: Runtime[TradeRuntime]):
+                return run_sync_flow(flow(state, runtime))
+        return node
+
     graph = StateGraph(TradeState, context_schema=TradeRuntime)
-    for name, node in [("classify", classify), ("collect", collect), ("prepare", prepare), ("confirm", confirm), ("execute", execute), ("await_result", await_result)]:
-        graph.add_node(name, node)
+    for name, node in [("classify", classify), ("collect", collect), ("prepare", prepare),
+                       ("execute", execute), ("await_result", await_result)]:
+        graph.add_node(name, graph_node(node))
+    graph.add_node("confirm", confirm)
     graph.add_edge(START, "classify")
     graph.add_edge("classify", "collect")
     graph.add_conditional_edges("collect", after_collect, ["collect", "prepare", END])

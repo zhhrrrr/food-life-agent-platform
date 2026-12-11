@@ -3,6 +3,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.async_runtime import run_blocking
 from app.core.config import get_settings
 from app.core.security import trusted_user_id
 from app.trade.service import get_trade_service
@@ -11,6 +12,13 @@ from app.trade.actions import TradeActionClient, build_action_registry
 from app.trade.gateway_client import TradeGatewayClient
 
 router = APIRouter(prefix="/api/agent/trade", tags=["trade-agent"])
+
+
+async def _call(request: Request, method, /, *args, **kwargs):
+    service = getattr(request.app.state, "trade_workflow", None)
+    if service is not None:
+        return await getattr(service, "a" + method)(*args, **kwargs)
+    return await run_blocking(lambda: getattr(get_trade_service(), method)(*args, **kwargs), namespace="compat-api")
 
 
 class TradeTurnRequest(BaseModel):
@@ -44,21 +52,21 @@ def trade_tools(request: Request):
 
 
 @router.post("/chat")
-def trade_chat(body: TradeTurnRequest, request: Request):
+async def trade_chat(body: TradeTurnRequest, request: Request):
     user_id, auth = identity(request)
-    return get_trade_service().turn(user_id=user_id, authorization=auth, **body.model_dump())
+    return await _call(request, "turn", user_id=user_id, authorization=auth, **body.model_dump())
 
 
 @router.get("/threads/{thread_id}")
-def trade_state(thread_id: str, request: Request):
+async def trade_state(thread_id: str, request: Request):
     user_id, _ = identity(request)
-    return get_trade_service().view(user_id, thread_id)
+    return await _call(request, "view", user_id, thread_id)
 
 
 @router.post("/threads/{thread_id}/recover")
-def recover_trade(thread_id: str, body: TradeTurnRequest, request: Request):
+async def recover_trade(thread_id: str, body: TradeTurnRequest, request: Request):
     user_id, auth = identity(request)
     if body.message or body.approved is not None or body.confirmation_id is not None or (body.thread_id and body.thread_id != thread_id):
         raise HTTPException(422, "恢复请求只接受原会话和request_id。")
-    return get_trade_service().turn(user_id=user_id, authorization=auth, session_id=body.session_id,
-                                    thread_id=thread_id, request_id=body.request_id, recover=True)
+    return await _call(request, "turn", user_id=user_id, authorization=auth, session_id=body.session_id,
+                       thread_id=thread_id, request_id=body.request_id, recover=True)

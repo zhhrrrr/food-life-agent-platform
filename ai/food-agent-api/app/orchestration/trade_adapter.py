@@ -6,6 +6,7 @@ import re
 
 from fastapi import HTTPException
 
+from app.core.async_runtime import method_io, run_async_flow, run_sync_flow
 from app.core.config import Settings
 from app.orchestration.models import AgentTask, TaskArtifact, TaskResult
 from app.trade.intent import TradeIntent, parse_intent
@@ -96,25 +97,37 @@ class TradeWorkflowAdapter:
     def thread_id(user_id: str, run_id: str, task_id: str) -> str:
         return hashlib.sha256(f"{user_id}:{run_id}:{task_id}".encode()).hexdigest()[:32]
 
-    def start(self, task: AgentTask, *, user_id: str, authorization: str, session_id: str, run_id: str) -> dict:
+    def _start(self, task: AgentTask, *, user_id: str, authorization: str, session_id: str, run_id: str):
         child_id = self.thread_id(user_id, run_id, task.id)
         try:
-            return self.service.view(user_id, child_id)
+            return (yield method_io(self.service, "view", user_id, child_id))
         except HTTPException as exc:
             if exc.status_code != 404:
                 raise
-        return self.service.turn(user_id=user_id, authorization=authorization, session_id=session_id,
+        return (yield method_io(self.service, "turn", user_id=user_id, authorization=authorization, session_id=session_id,
             thread_id=child_id, request_id="start-" + child_id, message=task.objective,
-            initial_intent=task.trade_intent.model_dump() if task.trade_intent else None)
+            initial_intent=task.trade_intent.model_dump() if task.trade_intent else None))
 
-    def resume(self, child: dict, *, user_id: str, authorization: str, session_id: str, request_id: str, reply: dict) -> dict:
-        current = self.service.view(user_id, child["thread_id"])
+    def start(self, task: AgentTask, **kwargs) -> dict:
+        return run_sync_flow(self._start(task, **kwargs))
+
+    async def astart(self, task: AgentTask, **kwargs) -> dict:
+        return await run_async_flow(self._start(task, **kwargs))
+
+    def _resume(self, child: dict, *, user_id: str, authorization: str, session_id: str, request_id: str, reply: dict):
+        current = yield method_io(self.service, "view", user_id, child["thread_id"])
         if current["status"] in {"completed", "failed", "rejected", "expired", "stale", "clarification"}:
             return current
-        return self.service.turn(user_id=user_id, authorization=authorization, session_id=session_id,
+        return (yield method_io(self.service, "turn", user_id=user_id, authorization=authorization, session_id=session_id,
             thread_id=child["thread_id"], request_id=hashlib.sha256(request_id.encode()).hexdigest(),
             message=reply.get("message", ""), approved=reply.get("approved"), confirmation_id=reply.get("confirmation_id"),
-            recover=reply.get("recover", False))
+            recover=reply.get("recover", False)))
+
+    def resume(self, child: dict, **kwargs) -> dict:
+        return run_sync_flow(self._resume(child, **kwargs))
+
+    async def aresume(self, child: dict, **kwargs) -> dict:
+        return await run_async_flow(self._resume(child, **kwargs))
 
     @staticmethod
     def result(task: AgentTask, child: dict) -> TaskResult:

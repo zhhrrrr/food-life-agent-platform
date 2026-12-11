@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import sqlite3
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
@@ -142,6 +144,154 @@ def confirm(parent: OrchestrationService, current: dict, request_id="confirm"):
         confirmation_id=current["trade"]["interrupt"]["confirmation_id"],
         approved=True,
     )
+
+
+@pytest.mark.parametrize("terminal_failure", [False, True])
+def test_async_double_graph_resumes_original_checkpoint_and_replays_receipt(tmp_path, terminal_failure):
+    async def scenario():
+        parent, child, _, actions = services(tmp_path, [workflow_task()])
+        try:
+            common = {"user_id": "7", "authorization": "Bearer token", "session_id": "session"}
+            preview = await parent.aturn(**common, message="请完成购买", request_id="start")
+            assert preview["execution_status"] == "waiting_input"
+            assert preview["trade"]["status"] == "awaiting_confirmation"
+            assert not actions.calls
+            confirmation = preview["trade"]["interrupt"]["confirmation_id"]
+            assert parent.view("7", preview["run_id"])["trade"]["interrupt"]["confirmation_id"] == confirmation
+            resume = {**common, "run_id": preview["run_id"], "message": "确认", "approved": True,
+                      "confirmation_id": confirmation, "task_id": "trade_transaction", "request_id": "confirm"}
+            await parent.aclose()
+            restarted = OrchestrationService(parent.settings, trade_service=child, initialize=False)
+            try:
+                if terminal_failure:
+                    await restarted.astart()
+                    async with restarted.database.aconnect() as db:
+                        await db.executescript("""
+                            CREATE TRIGGER fail_terminal BEFORE INSERT ON agent_run_events
+                            WHEN NEW.kind='turn_finished' BEGIN SELECT RAISE(ABORT,'simulated delivery failure'); END;
+                        """)
+                    with pytest.raises(sqlite3.IntegrityError, match="simulated delivery failure"):
+                        await restarted.aturn(**resume)
+                    assert len(actions.calls) == 1
+                    events = await restarted.aevents("7", preview["run_id"])
+                    assert not any(event["event"] in {"snapshot", "turn_finished"} and event["data"]["request_id"] == "confirm"
+                                   for event in events)
+                    async with restarted.database.aconnect() as db:
+                        await db.execute("DROP TRIGGER fail_terminal")
+                result = await restarted.aturn(**resume)
+                assert result["trade"]["result"]["data"]["orderId"] == 42
+                assert await restarted.aturn(**resume) == result
+                assert len(actions.calls) == 1
+                events = await restarted.aevents("7", preview["run_id"])
+                assert [event["data"]["request_id"] for event in events if event["event"] == "turn_finished"] == ["start", "confirm"]
+                if terminal_failure:
+                    event_id = events[-1]["id"]
+                    async with restarted.database.aconnect() as db:
+                        await db.execute("DELETE FROM agent_run_events WHERE id=?", (event_id,))
+                    assert await restarted.aturn(**resume) == result
+                    repaired = await restarted.aevents("7", preview["run_id"], after=event_id)
+                    assert repaired[-1]["event"] == "turn_finished"
+                    assert len(actions.calls) == 1
+            finally:
+                await restarted.aclose()
+        finally:
+            await parent.aclose()
+            parent.close()
+            await child.aclose()
+            child.close()
+
+    asyncio.run(scenario())
+
+
+def test_native_run_api_uses_lifespan_tasks_pause_and_replays_sse(tmp_path, monkeypatch):
+    import app.main as main
+
+    release = Event()
+    entered = Event()
+
+    async def worker(_):
+        entered.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        return {"response": "并发查询完成", "rag_mode": "native-test"}
+
+    def legacy_worker(_):
+        pytest.fail("lifespan run used the synchronous worker")
+
+    config = settings(tmp_path).model_copy(update={"session_memory_enabled": False, "gateway_trusted_secret": "test-gateway"})
+    task = AgentTask(id="read", agent="general", capability="general.respond", objective="read")
+    service = OrchestrationService
+    monkeypatch.setattr(main, "settings", config)
+    monkeypatch.setattr("app.api.trade.get_settings", lambda: config)
+    monkeypatch.setattr(main, "OrchestrationService", lambda settings, **kwargs: service(
+        settings, planner=FixedPlanner([task]), registry={"general.respond": CapabilitySpec(
+            "general", legacy_worker, ahandler=worker)}, **kwargs))
+    headers = {"authorization": "Bearer local-test", "x-user-id": "7", "x-internal-secret": "test-gateway"}
+    try:
+        with TestClient(main.app, headers=headers) as client:
+            payload = {"message": "你好", "session_id": "session", "request_id": "start-async"}
+            accepted = client.post("/api/agent/runs", json=payload)
+            assert accepted.status_code == 202, accepted.text
+            assert entered.wait(3)
+            run_id = accepted.json()["run_id"]
+            assert client.post("/api/agent/runs", json=payload).json()["run_id"] == run_id
+            assert client.post(f"/api/agent/runs/{run_id}/pause").json()["execution_status"] == "pausing"
+            release.set()
+            stream = client.get(f"/api/agent/runs/{run_id}/events?request_id=start-async")
+            assert "event: turn_finished" in stream.text
+            assert "paused" in stream.text
+            ids = [int(line.split(": ", 1)[1]) for line in stream.text.splitlines() if line.startswith("id: ")]
+            replay = client.get(f"/api/agent/runs/{run_id}/events?request_id=start-async", headers={"last-event-id": str(ids[0])})
+            assert f"id: {ids[0]}\n" not in replay.text
+            assert len(ids) == len(set(ids)) and ids == sorted(ids)
+            resumed = client.post(f"/api/agent/runs/{run_id}/resume", json={"session_id": "session", "request_id": "resume-async", "recover": True})
+            assert resumed.status_code == 202, resumed.text
+            finished = client.get(f"/api/agent/runs/{run_id}/events?request_id=resume-async")
+            assert "event: turn_finished" in finished.text
+            assert client.get(f"/api/agent/runs/{run_id}").json()["execution_status"] == "completed"
+            runtime = main.app.state.orchestration
+        assert not runtime.run_tasks.tasks
+        assert runtime.database._async_saver is None
+        assert main.app.state.orchestration is None
+    finally:
+        release.set()
+
+
+def test_async_duplicate_on_another_worker_cannot_terminate_the_original_stream(tmp_path):
+    async def scenario():
+        task = AgentTask(id="read", agent="general", capability="general.respond", objective="read")
+        registry = {"general.respond": CapabilitySpec("general", lambda _: {"response": "ok"})}
+        first = OrchestrationService(settings(tmp_path), planner=FixedPlanner([task]), registry=registry, initialize=False)
+        second = OrchestrationService(settings(tmp_path), planner=FixedPlanner([task]), registry=registry, initialize=False)
+        request = {"user_id": "7", "session_id": "session", "request_id": "same", "authorization": "", "message": "one"}
+        args, payload, _ = first._prepare_turn(**request)
+        try:
+            run_id, key = await first.aensure(**args)
+            async with first.storage.alease(key, request_id="same", payload=payload):
+                accepted = await second.asubmit(**request)
+                assert accepted["run_id"] == run_id
+                with pytest.raises(HTTPException) as conflict:
+                    await second.asubmit(**{**request, "message": "different"})
+                assert conflict.value.status_code == 409
+                with pytest.raises(HTTPException) as busy:
+                    await second.asubmit(**{**request, "run_id": run_id, "request_id": "busy", "recover": True})
+                assert busy.value.status_code == 409
+                assert await second.aevents("7", run_id) == []
+                admission = asyncio.create_task(second.asubmit(**{
+                    **request, "run_id": run_id, "request_id": "resume", "recover": True,
+                }))
+                await asyncio.sleep(0.03)
+                assert not admission.done()
+            await asyncio.wait_for(admission, 2)
+            if entry := second.run_tasks.tasks.get(key):
+                await asyncio.wait_for(entry.task, 2)
+            events = await second.aevents("7", run_id)
+            assert any(event["event"] == "turn_finished" and event["data"]["request_id"] == "resume" for event in events)
+        finally:
+            await second.aclose()
+            await first.aclose()
+
+    asyncio.run(scenario())
 
 
 def test_parent_checkpoint_resumes_confirmed_child_once(tmp_path):

@@ -32,7 +32,7 @@ cd ai/food-agent-api
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 Copy-Item .env.example .env
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8500
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8500 --loop asyncio:SelectorEventLoop
 ```
 
 在另一个终端从仓库根目录启动网页端，随后打开 `http://localhost:5173`。
@@ -54,6 +54,10 @@ npm run dev
 ## MCP 工具
 
 通过 `MCP_ENABLED=true` 启用 Streamable HTTP MCP 接口。15 个目录和交易查询工具对通过身份验证的 MCP 客户端开放。交易预览、支付和秒杀恢复查询，以及所有交易写操作，由内部工作流执行。部署参数、工具清单及 Java 接口映射见 [Tool 与 MCP 架构](docs/mcp-tools.md)。
+
+## Agent 并发运行
+
+FastAPI 生命周期管理异步客户端、运行任务和两张 LangGraph。`/api/agent/runs` 以 HTTP 202 受理，通过 SSE 查看进度。SQLite 或 PostgreSQL 持久化运行、事件、Lease 和交易回执。异步数据库使用现有文件和表，Windows 启动命令指定 psycopg 所需的 Selector 事件循环。详见 [异步架构、恢复语义与并发实测](docs/async-runtime.md)。
 
 ## 验证
 

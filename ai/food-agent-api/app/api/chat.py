@@ -5,6 +5,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.async_runtime import run_blocking
 from app.core.errors import FoodAgentError
 from app.core.metrics import CHAT_REQUESTS
 from app.core.security import trusted_user_id
@@ -59,21 +60,25 @@ class ChatResponse(BaseModel):
 
 
 @router.post("/chat", response_model=ChatResponse)
-def chat(chat_request: ChatRequest, request: Request) -> ChatResponse:
+async def chat(chat_request: ChatRequest, request: Request) -> ChatResponse:
     request_id = getattr(request.state, "request_id", "")
     session_id = chat_request.session_id or uuid4().hex
     authorization = request.headers.get("authorization", "")
     user_id = trusted_user_id(request.headers, session_memory.settings)
     start_time = time.perf_counter()
+    orchestration = getattr(request.app.state, "orchestration", None)
 
     # Writes run in a persistent workflow outside the retrying read-only task DAG.
     if chat_request.trade_thread_id and not chat_request.run_id:
-        trade = get_trade_service().turn(
+        trade_service = getattr(request.app.state, "trade_workflow", None)
+        args = dict(
             user_id=user_id, authorization=authorization, session_id=session_id,
             message=chat_request.message, thread_id=chat_request.trade_thread_id,
             request_id=chat_request.request_id, confirmation_id=chat_request.confirmation_id,
             approved=chat_request.approved,
         )
+        trade = await trade_service.aturn(**args) if trade_service is not None else await run_blocking(
+            lambda: get_trade_service().turn(**args), namespace="compat-api")
         CHAT_REQUESTS.labels(intent="trade", execution_status=trade["status"]).inc()
         return ChatResponse(
             session_id=session_id, run_id=trade["thread_id"], plan_revision=1,
@@ -85,13 +90,13 @@ def chat(chat_request: ChatRequest, request: Request) -> ChatResponse:
         raise HTTPException(422, "交易确认需要 run_id 或旧版 trade_thread_id。")
 
     try:
-        context, load_status = session_memory.load(
-            session_id,
-            user_id=user_id,
-            authorization=authorization,
-        )
-        result = run_food_agent(
-            chat_request.message,
+        if orchestration is not None:
+            context, load_status = await session_memory.aload(session_id, user_id=user_id, authorization=authorization)
+        else:
+            context, load_status = await run_blocking(session_memory.load, session_id, user_id=user_id,
+                                                       authorization=authorization, namespace="compat-api")
+        args = dict(
+            message=chat_request.message,
             authorization=authorization,
             session_history=context.history(session_memory.settings.session_memory_max_turns),
             session_id=session_id,
@@ -102,8 +107,9 @@ def chat(chat_request: ChatRequest, request: Request) -> ChatResponse:
             approved=chat_request.approved,
             confirmation_id=chat_request.confirmation_id,
         )
-        write_status = session_memory.append(
-            session_id,
+        result = await orchestration.aturn(**args) if orchestration is not None else await run_blocking(
+            run_food_agent, **args, namespace="compat-api")
+        memory_args = dict(
             user_id=user_id,
             authorization=authorization,
             user=chat_request.message,
@@ -114,6 +120,11 @@ def chat(chat_request: ChatRequest, request: Request) -> ChatResponse:
             entity_groups=result.get("entity_groups", []),
             session_constraints=result.get("session_constraints", {}),
         )
+        if orchestration is not None:
+            write_status = await session_memory.aappend(session_id, **memory_args)
+        else:
+            write_status = await run_blocking(session_memory.append, session_id, **memory_args,
+                                              namespace="compat-api")
         memory_status = f"{load_status}->{write_status}"
     except HTTPException:
         raise

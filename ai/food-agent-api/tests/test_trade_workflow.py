@@ -1,3 +1,4 @@
+import asyncio
 import time
 from types import SimpleNamespace
 from pathlib import Path
@@ -102,6 +103,51 @@ def test_restart_restores_interrupt_without_storing_authorization(workflow):
         assert all(b"test-token" not in bytes(value) for row in rows for value in row if value)
     finally:
         restarted.close()
+
+
+def test_cancelled_async_refund_reads_authoritative_result_without_resubmitting(tmp_path):
+    async def scenario():
+        committed = asyncio.Event()
+
+        class AsyncReads(Reads):
+            order_status = "PAID"
+
+            async def aget_order(self, order_id, authorization):
+                return self.get_order(order_id, authorization)
+
+        reads = AsyncReads()
+
+        class AsyncActions(Actions):
+            async def arefund(self, args, context):
+                self.calls.append((args.order_id, context.operation_id))
+                reads.order_status = "REFUNDED"
+                committed.set()
+                await asyncio.Event().wait()
+
+        config = Settings(trade_checkpoint_path=str(tmp_path / "cancelled.sqlite"), llm_router_enabled=False)
+        actions = AsyncActions()
+        service = TradeWorkflowService(config, read_client=reads, action_client=actions, initialize=False)
+        common = {"user_id": "7", "authorization": "Bearer token", "session_id": "session"}
+        try:
+            first = await service.aturn(**common, request_id="first", message="退款订单42",
+                initial_intent={"action": "refund", "order_id": 42, "refund_reason": "重复购买"})
+            assert first["status"] == "awaiting_confirmation"
+            thread_id = first["thread_id"]
+            operation = asyncio.create_task(service.aturn(**common, thread_id=thread_id, request_id="confirm",
+                approved=True, confirmation_id=first["interrupt"]["confirmation_id"]))
+            await asyncio.wait_for(committed.wait(), 1)
+            operation.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await operation
+            recovered = await service.aturn(**common, thread_id=thread_id, request_id="recover", recover=True)
+            assert recovered["status"] == "completed"
+            assert recovered["result"]["data"]["reconciled"] is True
+            assert len(actions.calls) == 1
+            assert (await service.asnapshot("7", thread_id)).values["operation_id"] == actions.calls[0][1]
+        finally:
+            await service.aclose()
+
+    asyncio.run(scenario())
 
 
 def test_response_loss_after_checkpoint_returns_same_workflow(workflow, monkeypatch):
