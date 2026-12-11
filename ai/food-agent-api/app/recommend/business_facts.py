@@ -27,19 +27,39 @@ class PackageCandidateEnricher:
     def enrich(
         self, hits: list[SearchHit], *, filters: SearchFilters, sort_by: str
     ) -> list[SearchHit]:
-        package_ids = list(dict.fromkeys(
+        package_ids = self._package_ids(hits)
+        if not package_ids:
+            return hits
+        execution = self.executor.execute(*self._snapshot_call(package_ids))[0]
+        return self._apply_snapshots(execution, hits, filters=filters, sort_by=sort_by)
+
+    async def aenrich(
+        self, hits: list[SearchHit], *, filters: SearchFilters, sort_by: str
+    ) -> list[SearchHit]:
+        package_ids = self._package_ids(hits)
+        if not package_ids:
+            return hits
+        executions = await self.executor.aexecute(*self._snapshot_call(package_ids))
+        return self._apply_snapshots(executions[0], hits, filters=filters, sort_by=sort_by)
+
+    @staticmethod
+    def _package_ids(hits: list[SearchHit]) -> list[int]:
+        return list(dict.fromkeys(
             int(hit.id.removeprefix("package-"))
             for hit in hits
             if hit.id.startswith("package-") and hit.id.removeprefix("package-").isdigit()
             and int(hit.id.removeprefix("package-")) > 0
         ))
-        if not package_ids:
-            return hits
 
-        execution = self.executor.execute(
+    @staticmethod
+    def _snapshot_call(package_ids: list[int]):
+        return (
             [ToolCall(name="trade_get_package_snapshots", arguments={"package_ids": package_ids})],
             ToolContext(allowed_tool_names=frozenset({"trade_get_package_snapshots"})),
-        )[0]
+        )
+
+    @staticmethod
+    def _apply_snapshots(execution, hits: list[SearchHit], *, filters: SearchFilters, sort_by: str) -> list[SearchHit]:
         result = execution.result
         available = (execution.succeeded and isinstance(result, GatewayQueryResult)
                      and result.has_data and isinstance(result.data, list))

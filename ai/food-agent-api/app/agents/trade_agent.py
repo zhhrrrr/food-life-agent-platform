@@ -50,6 +50,28 @@ def trade_agent_node(state: TradeAgentInput) -> dict[str, object]:
 def trade_advise_node(state: TradeAgentInput) -> dict[str, object]:
     intent = TradeIntent.model_validate(state["trade_intent"])
     data = _purchase_reader().advise(intent, state.get("authorization", ""))
+    return _purchase_payload(data)
+
+
+async def atrade_agent_node(state: TradeAgentInput) -> dict[str, object]:
+    if state.get("trade_intent"):
+        intent = TradeIntent.model_validate(state["trade_intent"])
+        result = await _purchase_reader().aquery(intent, state.get("authorization", ""))
+        return _require_available_facts(query_results_payload([result]))
+    result = await TradeChain().arun(
+        state["message"], authorization=state.get("authorization", ""),
+        upstream_artifacts=state.get("upstream_artifacts", {}), session_history=state.get("session_history", []),
+    )
+    return _require_available_facts(result.model_dump())
+
+
+async def atrade_advise_node(state: TradeAgentInput) -> dict[str, object]:
+    intent = TradeIntent.model_validate(state["trade_intent"])
+    data = await _purchase_reader().aadvise(intent, state.get("authorization", ""))
+    return _purchase_payload(data)
+
+
+def _purchase_payload(data: dict) -> dict[str, object]:
     facts = {name: GatewayQueryResult.model_validate(fact) for name, fact in data["facts"].items()}
     snapshot = facts.get("trade_get_package_snapshot")
     if snapshot is not None and not snapshot.has_data and snapshot.retryable:

@@ -36,6 +36,36 @@ class PreferenceExtraction(BaseModel):
 
 
 def preference_updates(message: str, *, settings=None) -> list[PreferenceUpdate]:
+    updates = _rule_updates(message)
+    if _needs_extraction(message, updates, settings):
+        from app.llm.structured_output import invoke_structured_output
+
+        try:
+            result = invoke_structured_output(
+                settings=settings, schema=PreferenceExtraction, messages=_extraction_messages(message),
+            )
+            updates = _verified_updates(message, result)
+        except Exception as exc:  # noqa: BLE001 - optional extraction must fail closed
+            logging.getLogger(__name__).warning("preference_extraction_failed error=%s", type(exc).__name__)
+    return _combine_updates(updates)
+
+
+async def apreference_updates(message: str, *, settings=None) -> list[PreferenceUpdate]:
+    updates = _rule_updates(message)
+    if _needs_extraction(message, updates, settings):
+        from app.llm.structured_output import ainvoke_structured_output
+
+        try:
+            result = await ainvoke_structured_output(
+                settings=settings, schema=PreferenceExtraction, messages=_extraction_messages(message),
+            )
+            updates = _verified_updates(message, result)
+        except Exception as exc:  # noqa: BLE001 - optional extraction must fail closed
+            logging.getLogger(__name__).warning("preference_extraction_failed error=%s", type(exc).__name__)
+    return _combine_updates(updates)
+
+
+def _rule_updates(message):
     updates = []
     labels = {
         "喜好": "favorite",
@@ -102,43 +132,37 @@ def preference_updates(message: str, *, settings=None) -> list[PreferenceUpdate]
                     evidence=clause,
                 )
             )
-    # LLM is only an optional extractor for explicit, otherwise-unrecognized memory requests.
-    if (
+    return updates
+
+
+def _needs_extraction(message, updates, settings):
+    return (
         not updates
-        and settings
+        and settings is not None
         and settings.llm_router_enabled
         and "记住" in message
         and not re.search(r"今天|这次|本次|朋友|同事|孩子|他|她", message)
-    ):
-        from app.llm.structured_output import invoke_structured_output
+    )
 
-        try:
-            result = invoke_structured_output(
-                settings=settings,
-                schema=PreferenceExtraction,
-                messages=[
-                    (
-                        "system",
-                        (
-                            "提取用户本人明确要求长期记住的饮食偏好。仅支持favorite/avoid/allergy/budget。"
-                            "evidence必须逐字引用原文，values必须出现在原文；不推断、不记录临时条件或他人信息。预算注明人均/总额/套餐。"
-                        ),
-                    ),
-                    ("human", message),
-                ],
-            )
-            updates = [
-                u
-                for u in result.updates
-                if u.evidence
-                and u.evidence in message
-                and all(v and v in u.evidence for v in u.values)
-                and (u.max_yuan is None or str(u.max_yuan) in u.evidence)
-            ]
-        except Exception as exc:  # noqa: BLE001 - optional extraction must fail closed
-            logging.getLogger(__name__).warning(
-                "preference_extraction_failed error=%s", type(exc).__name__
-            )
+
+def _extraction_messages(message):
+    return [
+        ("system", "提取用户本人明确要求长期记住的饮食偏好。仅支持favorite/avoid/allergy/budget。"
+         "evidence必须逐字引用原文，values必须出现在原文；不推断、不记录临时条件或他人信息。预算注明人均/总额/套餐。"),
+        ("human", message),
+    ]
+
+
+def _verified_updates(message, result):
+    return [
+        update for update in result.updates
+        if update.evidence and update.evidence in message
+        and all(value and value in update.evidence for value in update.values)
+        and (update.max_yuan is None or str(update.max_yuan) in update.evidence)
+    ]
+
+
+def _combine_updates(updates):
     combined = {}
     for update in updates:
         previous = combined.get(update.key)

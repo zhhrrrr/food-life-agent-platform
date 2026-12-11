@@ -7,7 +7,7 @@ from typing import Literal, TypedDict
 from pydantic import BaseModel, Field
 
 from app.core.config import get_settings
-from app.llm.structured_output import invoke_structured_output_with_fallback
+from app.llm.structured_output import ainvoke_structured_output_with_fallback, invoke_structured_output_with_fallback
 
 logger = logging.getLogger("food_agent.agents.general")
 
@@ -27,6 +27,20 @@ def general_agent_node(state: GeneralAgentInput) -> dict[str, object]:
     answer = simple_general_answer(message)
     if answer is None:
         answer = _generate_answer(message, state.get("session_history", []))
+    return _agent_result(message, answer)
+
+
+async def ageneral_agent_node(state: GeneralAgentInput) -> dict[str, object]:
+    message = state["message"].strip()
+    answer = simple_general_answer(message)
+    if answer is None:
+        answer = await ainvoke_structured_output_with_fallback(
+            **_answer_arguments(message, state.get("session_history", [])),
+        )
+    return _agent_result(message, answer)
+
+
+def _agent_result(message: str, answer: GeneralAnswer) -> dict[str, object]:
     return {
         "response": answer.response,
         "rag_mode": f"general_agent_{answer.response_type}",
@@ -39,9 +53,13 @@ def general_agent_node(state: GeneralAgentInput) -> dict[str, object]:
 
 
 def _generate_answer(message: str, history: list[object]) -> GeneralAnswer:
+    return invoke_structured_output_with_fallback(**_answer_arguments(message, history))
+
+
+def _answer_arguments(message: str, history: list[object]) -> dict:
     from app.memory.query_context import history_messages
 
-    return invoke_structured_output_with_fallback(
+    return dict(
         settings=get_settings(),
         schema=GeneralAnswer,
         messages=[

@@ -80,17 +80,33 @@ class DiscoveryReader:
                 DiscoveryQuery, lambda args, _: client.get_discovery(
                     args.model_dump(by_alias=True, exclude_none=True),
                 ), frozenset({"structured_discovery"}),
+                async_handler=(lambda args, _: client.aget_discovery(
+                    args.model_dump(by_alias=True, exclude_none=True),
+                )) if getattr(client, "aget_discovery", None) else None,
             ),
             ToolSpec(SHOP_SNAPSHOT_TOOL, "Read current facts for the supplied active shops.",
                      ShopSnapshotArgs, lambda args, _: client.get_shop_snapshots(args.shop_ids),
-                     frozenset({"shop_snapshots"})),
+                     frozenset({"shop_snapshots"}),
+                     async_handler=(lambda args, _: client.aget_shop_snapshots(args.shop_ids))
+                     if getattr(client, "aget_shop_snapshots", None) else None),
         ]), settings=settings)
 
     def _read(self, name: str, args: dict[str, object]):
-        execution = self.executor.execute(
+        return self._checked_result(self.executor.execute(*self._call(name, args))[0])
+
+    async def _aread(self, name: str, args: dict[str, object]):
+        executions = await self.executor.aexecute(*self._call(name, args))
+        return self._checked_result(executions[0])
+
+    @staticmethod
+    def _call(name, args):
+        return (
             [ToolCall(name=name, arguments=args)],
             ToolContext(allowed_tool_names=frozenset({name}), argument_constraints={name: args}),
-        )[0]
+        )
+
+    @staticmethod
+    def _checked_result(execution):
         result = execution.result
         if not execution.succeeded or not isinstance(result, GatewayQueryResult) or not result.has_data:
             raise DiscoveryUnavailable("business discovery request failed")
@@ -98,6 +114,14 @@ class DiscoveryReader:
 
     def page(self, query: DiscoveryQuery) -> DiscoveryPage:
         data = self._read(DISCOVERY_TOOL, query.model_dump(exclude_none=True))
+        return self._validated_page(query, data)
+
+    async def apage(self, query: DiscoveryQuery) -> DiscoveryPage:
+        data = await self._aread(DISCOVERY_TOOL, query.model_dump(exclude_none=True))
+        return self._validated_page(query, data)
+
+    @staticmethod
+    def _validated_page(query: DiscoveryQuery, data) -> DiscoveryPage:
         try:
             page = DiscoveryPage.model_validate(data)
         except ValidationError as exc:
@@ -111,8 +135,16 @@ class DiscoveryReader:
         return page
 
     def shop_snapshots(self, ids: list[int]) -> dict[int, SearchDocument]:
-        requested = set(ids)
         rows = self._read(SHOP_SNAPSHOT_TOOL, {"shop_ids": ids})
+        return self._validated_shop_snapshots(ids, rows)
+
+    async def ashop_snapshots(self, ids: list[int]) -> dict[int, SearchDocument]:
+        rows = await self._aread(SHOP_SNAPSHOT_TOOL, {"shop_ids": ids})
+        return self._validated_shop_snapshots(ids, rows)
+
+    @staticmethod
+    def _validated_shop_snapshots(ids: list[int], rows) -> dict[int, SearchDocument]:
+        requested = set(ids)
         if not isinstance(rows, list):
             raise DiscoveryUnavailable("business snapshots returned an invalid response")
         snapshots = {}
@@ -128,21 +160,37 @@ class DiscoveryReader:
 
     def candidate_ids(self, query: DiscoveryQuery) -> list[int]:
         cursor = 0
-        accepted = []
-        while True:
-            page = self.page(query.model_copy(update={
-                "page": 1, "page_size": 500, "sort": "relevance", "ids_only": True, "after_id": cursor,
-            }))
-            if any(previous >= current for previous, current in zip([cursor, *page.ids], page.ids)):
-                raise DiscoveryUnavailable("business discovery returned unordered candidate IDs")
-            accepted.extend(page.ids)
-            if page.next_after_id is None:
-                if len(accepted) < page.total:
-                    raise DiscoveryUnavailable("candidate scan ended before the reported population")
-                return accepted
-            if not page.ids or page.next_after_id != page.ids[-1]:
-                raise DiscoveryUnavailable("business discovery returned an invalid candidate cursor")
-            cursor = page.next_after_id
+        accepted: list[int] = []
+        while cursor is not None:
+            page = self.page(_candidate_page_query(query, cursor))
+            cursor = _accept_candidate_page(page, cursor, accepted)
+        return accepted
+
+    async def acandidate_ids(self, query: DiscoveryQuery) -> list[int]:
+        cursor = 0
+        accepted: list[int] = []
+        while cursor is not None:
+            page = await self.apage(_candidate_page_query(query, cursor))
+            cursor = _accept_candidate_page(page, cursor, accepted)
+        return accepted
+
+
+def _candidate_page_query(query: DiscoveryQuery, cursor: int) -> DiscoveryQuery:
+    return query.model_copy(update={
+        "page": 1, "page_size": 500, "sort": "relevance", "ids_only": True, "after_id": cursor,
+    })
+
+
+def _accept_candidate_page(page: DiscoveryPage, cursor: int, accepted: list[int]) -> int | None:
+    if any(previous >= current for previous, current in zip([cursor, *page.ids], page.ids)):
+        raise DiscoveryUnavailable("business discovery returned unordered candidate IDs")
+    accepted.extend(page.ids)
+    if page.next_after_id is None:
+        if len(accepted) < page.total:
+            raise DiscoveryUnavailable("candidate scan ended before the reported population")
+    elif not page.ids or page.next_after_id != page.ids[-1]:
+        raise DiscoveryUnavailable("business discovery returned an invalid candidate cursor")
+    return page.next_after_id
 
 
 def document_entity_id(document: SearchDocument | SearchHit, entity: DiscoveryEntity) -> int | None:

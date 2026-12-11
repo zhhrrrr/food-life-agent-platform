@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import math
@@ -6,6 +7,7 @@ from typing import Any
 from app.core.config import Settings, get_settings
 from app.llm.embedding_model import build_embedding_model, resolve_embedding_base_url
 from app.search.schemas import SearchDocument
+from app.tools.budget import bounded_http_timeout
 
 
 class RagEmbeddingService:
@@ -19,6 +21,12 @@ class RagEmbeddingService:
 
     def embed_query(self, text: str) -> list[float]:
         vector = self._get_model().embed_query(text)
+        return validate_embedding_vector(vector, self.settings.rag_embedding_dimensions)
+
+    async def aembed_query(self, text: str) -> list[float]:
+        model = self._model or build_embedding_model(self.settings)
+        async with asyncio.timeout(bounded_http_timeout(self.settings.embedding_timeout_seconds)):
+            vector = await model.aembed_query(text)
         return validate_embedding_vector(vector, self.settings.rag_embedding_dimensions)
 
     def embed_documents(self, documents: list[SearchDocument]) -> list[list[float]]:

@@ -1,12 +1,13 @@
 import json
 import logging
 import re
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.config import Settings, get_settings
-from app.llm.structured_output import invoke_structured_output_with_fallback
+from app.llm.structured_output import ainvoke_structured_output_with_fallback, invoke_structured_output_with_fallback
 from app.memory.conversation import REFERENCE
 from app.memory.entities import LABELS, explicit_ids
 from app.memory.preferences import preference_updates
@@ -15,6 +16,8 @@ from app.memory.session_memory import SessionTurn
 from app.rag.chain_models import (
     AgentChainResult,
     QueryRewriteBase,
+    GroundedAnswerResult,
+    ainvoke_grounded_answer,
     invoke_grounded_answer,
     merge_capabilities,
     select_references,
@@ -27,7 +30,7 @@ from app.recommend.constraints import extract_budget as _extract_budget
 from app.recommend.constraints import extract_party_size as _extract_party_size
 from app.recommend.constraints import party_size_range
 from app.recommend.discovery import (
-    DiscoveryQuery, DiscoveryReader, DiscoverySort, DiscoveryUnavailable, QueryMode, document_entity_id,
+    DiscoveryPage, DiscoveryQuery, DiscoveryReader, DiscoverySort, DiscoveryUnavailable, QueryMode, document_entity_id,
     asks_for_catalog, discovery_pagination, discovery_sort, exact_price, explicit_structured_request, is_platform_wide,
     wants_aggregate,
 )
@@ -169,6 +172,32 @@ def _discovery_query(message: str, rewrite: RecommendQueryRewrite, profile: dict
     return " ".join(dict.fromkeys([*terms, *dietary, kind]))
 
 
+@dataclass(frozen=True)
+class _RecommendationRequest:
+    message: str
+    context: QueryContext
+    rewrite: RecommendQueryRewrite
+    filters: SearchFilters
+    session_constraints: dict[str, object]
+    search_query: str
+    original: str
+    task_focus: str
+    focus: str | None
+
+    @property
+    def rerank_query(self) -> str | None:
+        return self.task_focus or self.focus
+
+
+def _recommendation_message(request: _RecommendationRequest, mode: str, response: str) -> RecommendResult:
+    return RecommendResult(
+        response=response, rag_mode=f"recommend_agent_{mode}",
+        query=request.message, rewritten_query=request.search_query,
+        capabilities=list(request.rewrite.capabilities), session_constraints=request.session_constraints,
+        query_mode=request.rewrite.query_mode,
+    )
+
+
 class RecommendChain:
     def __init__(
         self,
@@ -198,6 +227,62 @@ class RecommendChain:
             return AgentChainResult(response=query_context.clarification, rag_mode="reference_clarification",
                 query=message, rewritten_query=message, capabilities=["clarify"])
         rewrite = self.rewrite_query(message, query_context)
+        request = self._prepare_request(message, query_context, rewrite, task_objective)
+        if isinstance(request, RecommendResult):
+            return request
+        retrieval = self._retrieve(request)
+        if isinstance(retrieval, RecommendResult):
+            return retrieval
+
+        hits = retrieval.hits
+        if hits and rewrite.query_mode == "semantic":
+            hits = self.package_enricher.enrich(hits, filters=request.filters, sort_by="relevance")
+            if re.search(r"人均|价格|评分|销量", message):
+                hits = self._verify_semantic_shop_facts(hits)
+        evidence = self._answer_evidence(request, retrieval, hits)
+        if isinstance(evidence, RecommendResult):
+            return evidence
+        context, unverified_servings, restrictions = evidence
+        generation = invoke_grounded_answer(**self._answer_arguments(request, context))
+        return self._answer_result(request, retrieval, context, generation, unverified_servings, restrictions)
+
+    @tool_budgeted
+    async def arun(
+        self,
+        message: str,
+        session_history: list[SessionTurn] | None = None,
+        memory_context: dict | None = None,
+        *,
+        task_objective: str = "",
+    ) -> AgentChainResult:
+        query_context = build_query_context(message, session_history, memory_context, self.settings.memory_context_max_chars)
+        if query_context.clarification:
+            return AgentChainResult(response=query_context.clarification, rag_mode="reference_clarification",
+                query=message, rewritten_query=message, capabilities=["clarify"])
+        rewrite = await self.arewrite_query(message, query_context)
+        request = self._prepare_request(message, query_context, rewrite, task_objective)
+        if isinstance(request, RecommendResult):
+            return request
+        retrieval = await self._aretrieve(request)
+        if isinstance(retrieval, RecommendResult):
+            return retrieval
+
+        hits = retrieval.hits
+        if hits and rewrite.query_mode == "semantic":
+            hits = await self.package_enricher.aenrich(hits, filters=request.filters, sort_by="relevance")
+            if re.search(r"人均|价格|评分|销量", message):
+                hits = await self._averify_semantic_shop_facts(hits)
+        evidence = self._answer_evidence(request, retrieval, hits)
+        if isinstance(evidence, RecommendResult):
+            return evidence
+        context, unverified_servings, restrictions = evidence
+        generation = await ainvoke_grounded_answer(**self._answer_arguments(request, context))
+        return self._answer_result(request, retrieval, context, generation, unverified_servings, restrictions)
+
+    @staticmethod
+    def _prepare_request(
+        message: str, query_context: QueryContext, rewrite: RecommendQueryRewrite, task_objective: str,
+    ) -> _RecommendationRequest | RecommendResult:
         session_constraints = {key: value for key, value in rewrite.model_dump().items()
                                if key in {"budget", "dietary_requirements", "party_size", "cuisines", "areas", "scenes"}}
         filters = _search_filters(rewrite)
@@ -214,40 +299,50 @@ class RecommendChain:
                 session_constraints=session_constraints, query_mode=rewrite.query_mode,
             )
         original = rewrite.search_query if query_context.follow_up else query_context.retrieval_query
+        return _RecommendationRequest(
+            message, query_context, rewrite, filters, session_constraints, search_query, original, task_focus, focus,
+        )
+
+    def _retrieve(self, request: _RecommendationRequest) -> RetrievalResult | RecommendResult:
+        rewrite = request.rewrite
         try:
             if rewrite.query_mode == "structured":
-                return self._run_structured(message, rewrite, session_constraints)
+                return self._run_structured(request.message, rewrite, request.session_constraints)
             if rewrite.query_mode == "hybrid":
-                retrieval = self._retrieve_scoped(rewrite, search_query, original, task_focus or focus)
+                retrieval = self._retrieve_scoped(rewrite, request.search_query, request.original, request.rerank_query)
             else:
                 retrieval = self.retriever.retrieve(
-                    "recommend", search_query, size=5, original_query=original,
-                    capabilities=list(rewrite.capabilities), filters=filters, rerank_query=task_focus or focus,
+                    "recommend", request.search_query, size=5, original_query=request.original,
+                    capabilities=list(rewrite.capabilities), filters=request.filters, rerank_query=request.rerank_query,
                 )
         except (DiscoveryUnavailable, ToolBudgetExceeded):
-            return RecommendResult(
-                response="实时业务查询暂不可用，无法完整核实这些条件，请稍后重试。",
-                rag_mode=f"recommend_agent_{rewrite.query_mode}_unavailable", query=message,
-                rewritten_query=search_query, capabilities=list(rewrite.capabilities),
-                session_constraints=session_constraints, query_mode=rewrite.query_mode,
-            )
+            return _recommendation_message(request, f"{rewrite.query_mode}_unavailable",
+                                           "实时业务查询暂不可用，无法完整核实这些条件，请稍后重试。")
+        return retrieval
 
+    async def _aretrieve(self, request: _RecommendationRequest) -> RetrievalResult | RecommendResult:
+        rewrite = request.rewrite
+        try:
+            if rewrite.query_mode == "structured":
+                return await self._arun_structured(request.message, rewrite, request.session_constraints)
+            if rewrite.query_mode == "hybrid":
+                retrieval = await self._aretrieve_scoped(rewrite, request.search_query, request.original, request.rerank_query)
+            else:
+                retrieval = await self.retriever.aretrieve(
+                    "recommend", request.search_query, size=5, original_query=request.original,
+                    capabilities=list(rewrite.capabilities), filters=request.filters, rerank_query=request.rerank_query,
+                )
+        except (DiscoveryUnavailable, ToolBudgetExceeded):
+            return _recommendation_message(request, f"{rewrite.query_mode}_unavailable",
+                                           "实时业务查询暂不可用，无法完整核实这些条件，请稍后重试。")
+        return retrieval
+
+    def _answer_evidence(
+        self, request: _RecommendationRequest, retrieval: RetrievalResult, hits: list[SearchHit],
+    ) -> tuple[RagContext, set[str], list[str]] | RecommendResult:
+        rewrite = request.rewrite
         if not retrieval.has_hits:
-            return RecommendResult(
-                response=_no_candidate_message(rewrite),
-                rag_mode=f"recommend_agent_{retrieval.mode}_no_hit",
-                query=message,
-                rewritten_query=search_query,
-                capabilities=list(rewrite.capabilities),
-                session_constraints=session_constraints,
-                query_mode=rewrite.query_mode,
-            )
-
-        hits = retrieval.hits
-        if rewrite.query_mode == "semantic":
-            hits = self.package_enricher.enrich(hits, filters=filters, sort_by="relevance")
-            if re.search(r"人均|价格|评分|销量", message):
-                hits = self._verify_semantic_shop_facts(hits)
+            return _recommendation_message(request, f"{retrieval.mode}_no_hit", _no_candidate_message(rewrite))
         unverified_servings: set[str] = set()
         if rewrite.party_size is not None:
             hits, unverified_servings = _filter_package_servings(
@@ -260,27 +355,22 @@ class RecommendChain:
         if excluded_terms:
             hits = [hit for hit in hits if not _has_dietary_conflict(hit, excluded_terms)]
         if not hits:
-            return RecommendResult(
-                response=_no_candidate_message(rewrite),
-                rag_mode=f"recommend_agent_{retrieval.mode}_no_available_candidate",
-                query=message,
-                rewritten_query=search_query,
-                capabilities=list(rewrite.capabilities),
-                session_constraints=session_constraints,
-                query_mode=rewrite.query_mode,
-            )
+            return _recommendation_message(request, f"{retrieval.mode}_no_available_candidate", _no_candidate_message(rewrite))
         evidence = build_context(
             hits,
             max_chars=self.settings.rag_context_max_chars,
         )
-        generation = invoke_grounded_answer(
+        return evidence, unverified_servings, restrictions
+
+    def _answer_arguments(self, request: _RecommendationRequest, evidence: RagContext) -> dict[str, Any]:
+        return dict(
             settings=self.settings,
             messages=_answer_messages(
-                message,
-                rewrite,
+                request.message,
+                request.rewrite,
                 evidence.prompt,
-                query_context.history_prompt,
-                task_objective=task_focus,
+                request.context.history_prompt,
+                task_objective=request.task_focus,
             ),
             fallback_answer=_template_answer(evidence),
             reference_ids=[hit.id for hit in evidence.hits],
@@ -288,6 +378,12 @@ class RecommendChain:
             logger=logger,
             chat_model=self.chat_model,
         )
+
+    @staticmethod
+    def _answer_result(
+        request: _RecommendationRequest, retrieval: RetrievalResult, evidence: RagContext,
+        generation: GroundedAnswerResult, unverified_servings: set[str], restrictions: list[str],
+    ) -> RecommendResult:
         answer = generation.answer
         if unverified_servings.intersection(hit.id for hit in evidence.hits):
             answer = answer.model_copy(update={
@@ -303,13 +399,13 @@ class RecommendChain:
                 f"recommend_agent_{retrieval.mode}_"
                 f"{'template' if generation.used_fallback else 'llm'}"
             ),
-            query=message,
-            rewritten_query=search_query,
-            capabilities=list(rewrite.capabilities),
+            query=request.message,
+            rewritten_query=request.search_query,
+            capabilities=list(request.rewrite.capabilities),
             context=evidence.items,
             references=select_references(reference_dicts, answer.used_reference_ids),
-            session_constraints=session_constraints,
-            query_mode=rewrite.query_mode,
+            session_constraints=request.session_constraints,
+            query_mode=request.rewrite.query_mode,
             facts=[_live_fact(hit.id, hit.metadata) for hit in evidence.hits
                    if hit.metadata.get("factSource") == "business_api"],
         )
@@ -318,7 +414,19 @@ class RecommendChain:
         query = rewrite.structured_query
         if query is None:
             raise DiscoveryUnavailable("missing validated query")
-        page = self.discovery_reader.page(query)
+        return self._structured_result(message, rewrite, session_constraints, query, self.discovery_reader.page(query))
+
+    async def _arun_structured(self, message, rewrite, session_constraints) -> RecommendResult:
+        query = rewrite.structured_query
+        if query is None:
+            raise DiscoveryUnavailable("missing validated query")
+        return self._structured_result(message, rewrite, session_constraints, query, await self.discovery_reader.apage(query))
+
+    @staticmethod
+    def _structured_result(
+        message: str, rewrite: RecommendQueryRewrite, session_constraints: dict[str, object],
+        query: DiscoveryQuery, page: DiscoveryPage,
+    ) -> RecommendResult:
         offset = (query.page - 1) * query.page_size
         count_only = wants_aggregate(message)
         lines = [f"实时数据库查询共匹配 {page.total} 条。" if count_only else
@@ -366,12 +474,7 @@ class RecommendChain:
             "recommend", search_query, size=5, original_query=original,
             capabilities=list(rewrite.capabilities), rerank_query=rerank_query, scopes=scopes, **entities,
         )
-        field = f"{query.entity}Id"
-        allowed = set(identifiers)
-        selected_ids = list(dict.fromkeys(
-            identifier for hit in retrieval.hits
-            if type(identifier := hit.metadata.get(field)) is int and identifier in allowed
-        ))
+        selected_ids = self._selected_candidate_ids(query, identifiers, retrieval)
         if not selected_ids:
             return retrieval.model_copy(update={"hits": []})
         # Eligibility may change after SQL paging and ANN search, so verify the
@@ -379,6 +482,45 @@ class RecommendChain:
         snapshots = self.discovery_reader.page(query.model_copy(update={
             f"{query.entity}_ids": selected_ids, "page": 1, "page_size": len(selected_ids), "sort": "relevance",
         }))
+        return self._apply_candidate_snapshots(query, selected_ids, retrieval, snapshots)
+
+    async def _aretrieve_scoped(self, rewrite, search_query, original, rerank_query) -> RetrievalResult:
+        query = rewrite.structured_query
+        if query is None:
+            raise DiscoveryUnavailable("missing validated candidate query")
+        identifiers = await self.discovery_reader.acandidate_ids(query)
+        if not identifiers:
+            return RetrievalResult(agent="recommend", query=search_query, mode="hybrid_sql_empty")
+        entities = {"shop_ids": identifiers} if query.entity == "shop" else {"package_ids": identifiers}
+        scopes = ["shops", "reviews"] if query.entity == "shop" else ["packages", "reviews"]
+        retrieval = await self.retriever.aretrieve_scoped(
+            "recommend", search_query, size=5, original_query=original,
+            capabilities=list(rewrite.capabilities), rerank_query=rerank_query, scopes=scopes, **entities,
+        )
+        selected_ids = self._selected_candidate_ids(query, identifiers, retrieval)
+        if not selected_ids:
+            return retrieval.model_copy(update={"hits": []})
+        # Eligibility may change after SQL paging and ANN search, so verify the
+        # selected IDs again with the same hard filters before exposing facts.
+        snapshots = await self.discovery_reader.apage(query.model_copy(update={
+            f"{query.entity}_ids": selected_ids, "page": 1, "page_size": len(selected_ids), "sort": "relevance",
+        }))
+        return self._apply_candidate_snapshots(query, selected_ids, retrieval, snapshots)
+
+    @staticmethod
+    def _selected_candidate_ids(query: DiscoveryQuery, identifiers: list[int], retrieval: RetrievalResult) -> list[int]:
+        field = f"{query.entity}Id"
+        allowed = set(identifiers)
+        return list(dict.fromkeys(
+            identifier for hit in retrieval.hits
+            if type(identifier := hit.metadata.get(field)) is int and identifier in allowed
+        ))
+
+    @staticmethod
+    def _apply_candidate_snapshots(
+        query: DiscoveryQuery, selected_ids: list[int], retrieval: RetrievalResult, snapshots: DiscoveryPage,
+    ) -> RetrievalResult:
+        field = f"{query.entity}Id"
         current = {item.metadata[field]: item for item in snapshots.items if item.metadata.get(field) in selected_ids}
         hits = []
         for hit in retrieval.hits:
@@ -394,14 +536,32 @@ class RecommendChain:
         return retrieval.model_copy(update={"hits": hits, "mode": f"hybrid_sql_{retrieval.mode}"})
 
     def _verify_semantic_shop_facts(self, hits: list[SearchHit]) -> list[SearchHit]:
-        ids = {hit.id: identifier for hit in hits
-               if (identifier := document_entity_id(hit, "shop")) is not None}
+        ids = self._semantic_shop_ids(hits)
         if not ids:
             return hits
         try:
             active = self.discovery_reader.shop_snapshots(list(dict.fromkeys(ids.values())))
         except DiscoveryUnavailable:
             active = None
+        return self._apply_shop_snapshots(hits, ids, active)
+
+    async def _averify_semantic_shop_facts(self, hits: list[SearchHit]) -> list[SearchHit]:
+        ids = self._semantic_shop_ids(hits)
+        if not ids:
+            return hits
+        try:
+            active = await self.discovery_reader.ashop_snapshots(list(dict.fromkeys(ids.values())))
+        except DiscoveryUnavailable:
+            active = None
+        return self._apply_shop_snapshots(hits, ids, active)
+
+    @staticmethod
+    def _semantic_shop_ids(hits: list[SearchHit]) -> dict[str, int]:
+        return {hit.id: identifier for hit in hits
+               if (identifier := document_entity_id(hit, "shop")) is not None}
+
+    @staticmethod
+    def _apply_shop_snapshots(hits, ids, active) -> list[SearchHit]:
         verified = []
         for hit in hits:
             if hit.id not in ids:
@@ -437,6 +597,32 @@ class RecommendChain:
             chat_model=self.chat_model,
         )
 
+        return self._ground_rewritten_query(message, context, result, fallback, current, profile, global_scope)
+
+    async def arewrite_query(
+        self,
+        message: str,
+        query_context: QueryContext | None = None,
+    ) -> RecommendQueryRewrite:
+        context = query_context or build_query_context(message, None)
+        global_scope = is_platform_wide(message)
+        current = _fallback_rewrite(message)
+        fallback = current if global_scope else _with_session_constraints(current, context)
+        profile = {} if global_scope else context.profile
+        result = fallback if _discovery_query(message, fallback, profile) is not None else await ainvoke_structured_output_with_fallback(
+            settings=self.settings,
+            schema=RecommendQueryRewrite,
+            messages=_rewrite_messages(message, context.history_prompt),
+            fallback=fallback,
+            operation="recommend_query_rewrite",
+            logger=logger,
+            chat_model=self.chat_model,
+        )
+
+        return self._ground_rewritten_query(message, context, result, fallback, current, profile, global_scope)
+
+    @staticmethod
+    def _ground_rewritten_query(message, context, result, fallback, current, profile, global_scope) -> RecommendQueryRewrite:
         grounded = _ground_rewrite(
             result,
             fallback,

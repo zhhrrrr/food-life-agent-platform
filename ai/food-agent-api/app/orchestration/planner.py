@@ -11,7 +11,7 @@ from app.core.langsmith import redact, trace_inputs
 from app.agents.general_agent import simple_general_answer
 from app.core.config import Settings, get_settings
 from app.graph.semantic_router import SemanticRouter
-from app.llm.structured_output import invoke_structured_output
+from app.llm.structured_output import ainvoke_structured_output, invoke_structured_output
 from app.memory.conversation import reference_intent
 from app.memory.entities import ID_PATTERNS
 from app.memory.session_memory import (
@@ -151,25 +151,9 @@ class DynamicPlanner:
         profile: dict | None = None,
     ) -> ExecutionPlan:
         session_history = history or []
-        product = parse_product_slots(message)
-        if product is not None:
-            task = AgentTask(id="product_operation", agent="trade", capability="trade.product",
-                             objective=message, trade_intent=TradeIntent.model_validate(product))
-            return validate_plan(ExecutionPlan(run_id=uuid4().hex, goal=message, tasks=[task],
-                                               confidence=1, reason="explicit product command", source="rules"))
-        if simple_general_answer(message) is not None:
-            return validate_plan(_single_plan(message, "general", 1.0, "greeting", "rules"))
-
-        if NEGATED_TRANSACTION.search(message):
-            clauses = [clause.strip() for clause in re.split(r"[，,。；;！？!?\n]", message)]
-            read_request = "，".join(clause for clause in clauses if READ_REQUEST.match(clause)
-                                     and not NEGATED_TRANSACTION.search(clause)
-                                     and not detect_trade_mutation(clause))
-            if read_request:
-                plan = self._validate_or_general(_rules_plan(read_request, session_history), read_request)
-                if all(task.capability != "trade.workflow" for task in plan.tasks):
-                    return plan.model_copy(update={"goal": message})
-            return validate_plan(_single_plan(message, "general", 0.4, "negated transaction requires semantic clarification", "rules"))
+        early_plan = self._preplan(message, session_history)
+        if early_plan is not None:
+            return early_plan
 
         if self.settings.semantic_router_enabled:
             candidate = self._semantic_plan(message, session_history)
@@ -190,15 +174,7 @@ class DynamicPlanner:
                     messages=messages,
                     chat_model=self.chat_model,
                 )
-                candidate = _materialize_draft(
-                    draft, goal=message, run_id=uuid4().hex, revision=1, source="llm",
-                )
-                _validate_grounded_ids(candidate, message, session_history)
-                return validate_plan(
-                    candidate,
-                    max_tasks=self.settings.orchestration_max_tasks,
-                    max_depth=self.settings.orchestration_max_depth,
-                )
+                return self._validate_draft(draft, message, session_history)
             except Exception as exc:  # noqa: BLE001 - planner boundary must degrade safely
                 logger.warning("dynamic_plan_rejected attempt=%s error=%s detail=%s",
                                attempt + 1, type(exc).__name__, exc)
@@ -208,38 +184,127 @@ class DynamicPlanner:
                     + ". Correct the plan for the ORIGINAL user request, following the exact schema and constraints."))
         return self._validate_or_general(_rules_plan(message, session_history), message)
 
+    @traceable(name="planner.plan", process_inputs=trace_inputs, process_outputs=redact)
+    async def aplan(
+        self,
+        message: str,
+        history: list[SessionTurn] | None = None,
+        *,
+        profile: dict | None = None,
+    ) -> ExecutionPlan:
+        session_history = history or []
+        early_plan = self._preplan(message, session_history)
+        if early_plan is not None:
+            return early_plan
+
+        if self.settings.semantic_router_enabled:
+            candidate = await self._asemantic_plan(message, session_history)
+            if candidate is not None:
+                return candidate
+
+        if not self.settings.llm_router_enabled:
+            return self._validate_or_general(_rules_plan(message, session_history), message)
+
+        messages = []
+        for attempt in range(2):
+            try:
+                if attempt == 0:
+                    messages = _planner_messages(message, session_history, profile)
+                draft = await ainvoke_structured_output(
+                    settings=self.planner_settings,
+                    schema=PlanDraft,
+                    messages=messages,
+                    chat_model=self.chat_model,
+                )
+                return self._validate_draft(draft, message, session_history)
+            except Exception as exc:  # noqa: BLE001 - planner boundary must degrade safely
+                logger.warning("dynamic_plan_rejected attempt=%s error=%s detail=%s",
+                               attempt + 1, type(exc).__name__, exc)
+                if attempt or not messages or not isinstance(exc, ValueError):
+                    break
+                messages.append(("human", "The preceding draft failed validation: " + str(exc)[:800]
+                    + ". Correct the plan for the ORIGINAL user request, following the exact schema and constraints."))
+        return self._validate_or_general(_rules_plan(message, session_history), message)
+
+    def _preplan(self, message: str, session_history: list[SessionTurn]) -> ExecutionPlan | None:
+        product = parse_product_slots(message)
+        if product is not None:
+            task = AgentTask(id="product_operation", agent="trade", capability="trade.product",
+                             objective=message, trade_intent=TradeIntent.model_validate(product))
+            return validate_plan(ExecutionPlan(run_id=uuid4().hex, goal=message, tasks=[task],
+                                               confidence=1, reason="explicit product command", source="rules"))
+        if simple_general_answer(message) is not None:
+            return validate_plan(_single_plan(message, "general", 1.0, "greeting", "rules"))
+
+        if NEGATED_TRANSACTION.search(message):
+            clauses = [clause.strip() for clause in re.split(r"[，,。；;！？!?\n]", message)]
+            read_request = "，".join(clause for clause in clauses if READ_REQUEST.match(clause)
+                                     and not NEGATED_TRANSACTION.search(clause)
+                                     and not detect_trade_mutation(clause))
+            if read_request:
+                plan = self._validate_or_general(_rules_plan(read_request, session_history), read_request)
+                if all(task.capability != "trade.workflow" for task in plan.tasks):
+                    return plan.model_copy(update={"goal": message})
+            return validate_plan(_single_plan(message, "general", 0.4, "negated transaction requires semantic clarification", "rules"))
+
+        return None
+
+    def _validate_draft(self, draft: PlanDraft, message: str, session_history: list[SessionTurn]) -> ExecutionPlan:
+        candidate = _materialize_draft(
+            draft, goal=message, run_id=uuid4().hex, revision=1, source="llm",
+        )
+        _validate_grounded_ids(candidate, message, session_history)
+        return validate_plan(
+            candidate,
+            max_tasks=self.settings.orchestration_max_tasks,
+            max_depth=self.settings.orchestration_max_depth,
+        )
+
     def _semantic_plan(self, message: str, history: list[SessionTurn]) -> ExecutionPlan | None:
         if mutation_action(message) or COMPOUND_REQUEST.search(message):
             return None
         try:
             match = self.semantic_router.match(message, history)
-            if match is None or not match.accepted:
-                return None
-            # Similarity predicts one intent. Explicit signals of a different domain
-            # require the planner to preserve all requested steps.
-            domains = set(detect_domain_agents(message))
-            if domains and domains != {match.intent}:
-                return None
-
-            trade_query = None
-            if match.intent == "trade":
-                trade_intent = parse_intent(message, {}, self.rule_settings)
-                if trade_intent.action not in {"unknown", "query"} or _is_trade_policy_only(message, trade_intent):
-                    return None
-                if _requires_typed_trade_query(trade_intent):
-                    trade_query = trade_intent
-
-            candidate = instantiate_plan_template(
-                match.intent, match.matched_capability, message, match.score, trade_query=trade_query,
-            )
-            if candidate is None:
-                return None
-            _validate_grounded_ids(candidate, message, history)
-            return validate_plan(candidate, max_tasks=self.settings.orchestration_max_tasks,
-                                 max_depth=self.settings.orchestration_max_depth)
+            return self._validate_semantic_match(match, message, history)
         except Exception as exc:  # noqa: BLE001 - routing failures fall through to the planner
             logger.warning("semantic_plan_rejected error=%s", type(exc).__name__)
             return None
+
+    async def _asemantic_plan(self, message: str, history: list[SessionTurn]) -> ExecutionPlan | None:
+        if mutation_action(message) or COMPOUND_REQUEST.search(message):
+            return None
+        try:
+            match = await self.semantic_router.amatch(message, history)
+            return self._validate_semantic_match(match, message, history)
+        except Exception as exc:  # noqa: BLE001 - routing failures fall through to the planner
+            logger.warning("semantic_plan_rejected error=%s", type(exc).__name__)
+            return None
+
+    def _validate_semantic_match(self, match, message: str, history: list[SessionTurn]) -> ExecutionPlan | None:
+        if match is None or not match.accepted:
+            return None
+        # Similarity predicts one intent. Explicit signals of a different domain
+        # require the planner to preserve all requested steps.
+        domains = set(detect_domain_agents(message))
+        if domains and domains != {match.intent}:
+            return None
+
+        trade_query = None
+        if match.intent == "trade":
+            trade_intent = parse_intent(message, {}, self.rule_settings)
+            if trade_intent.action not in {"unknown", "query"} or _is_trade_policy_only(message, trade_intent):
+                return None
+            if _requires_typed_trade_query(trade_intent):
+                trade_query = trade_intent
+
+        candidate = instantiate_plan_template(
+            match.intent, match.matched_capability, message, match.score, trade_query=trade_query,
+        )
+        if candidate is None:
+            return None
+        _validate_grounded_ids(candidate, message, history)
+        return validate_plan(candidate, max_tasks=self.settings.orchestration_max_tasks,
+                             max_depth=self.settings.orchestration_max_depth)
 
     def replan(
         self,
@@ -257,26 +322,7 @@ class DynamicPlanner:
                 messages=_replan_messages(plan, results),
                 chat_model=self.chat_model,
             )
-            revised = _materialize_draft(
-                draft,
-                goal=plan.goal,
-                run_id=plan.run_id,
-                revision=plan.revision + 1,
-                source="replan",
-            )
-            completed_ids = {result.task_id for result in results if result.status == "succeeded"}
-            completed = [task for task in plan.tasks if task.id in completed_ids]
-            repairs = [task for task in revised.tasks if task.id not in completed_ids]
-            if not repairs:
-                return None
-            revised = revised.model_copy(update={"tasks": completed + repairs})
-            validate_replan(plan, revised)
-            _validate_grounded_ids(revised, plan.goal, results=results, previous=plan)
-            return validate_plan(
-                revised,
-                max_tasks=self.settings.orchestration_max_tasks,
-                max_depth=self.settings.orchestration_max_depth,
-            )
+            return self._validate_revision(draft, plan, results)
         except Exception as exc:  # noqa: BLE001 - replanning is optional recovery
             logger.warning(
                 "dynamic_replan_skipped error=%s detail=%s",
@@ -284,6 +330,55 @@ class DynamicPlanner:
                 exc,
             )
             return None
+
+    async def areplan(
+        self,
+        plan: ExecutionPlan,
+        results: list[TaskResult],
+    ) -> ExecutionPlan | None:
+        if not self.settings.llm_router_enabled or any(
+            task.capability in TRADE_WORKFLOW_CAPABILITIES for task in plan.tasks
+        ):
+            return None
+        try:
+            draft = await ainvoke_structured_output(
+                settings=self.planner_settings,
+                schema=PlanDraft,
+                messages=_replan_messages(plan, results),
+                chat_model=self.chat_model,
+            )
+            return self._validate_revision(draft, plan, results)
+        except Exception as exc:  # noqa: BLE001 - replanning is optional recovery
+            logger.warning(
+                "dynamic_replan_skipped error=%s detail=%s",
+                type(exc).__name__,
+                exc,
+            )
+            return None
+
+    def _validate_revision(
+        self, draft: PlanDraft, plan: ExecutionPlan, results: list[TaskResult],
+    ) -> ExecutionPlan | None:
+        revised = _materialize_draft(
+            draft,
+            goal=plan.goal,
+            run_id=plan.run_id,
+            revision=plan.revision + 1,
+            source="replan",
+        )
+        completed_ids = {result.task_id for result in results if result.status == "succeeded"}
+        completed = [task for task in plan.tasks if task.id in completed_ids]
+        repairs = [task for task in revised.tasks if task.id not in completed_ids]
+        if not repairs:
+            return None
+        revised = revised.model_copy(update={"tasks": completed + repairs})
+        validate_replan(plan, revised)
+        _validate_grounded_ids(revised, plan.goal, results=results, previous=plan)
+        return validate_plan(
+            revised,
+            max_tasks=self.settings.orchestration_max_tasks,
+            max_depth=self.settings.orchestration_max_depth,
+        )
 
     def _validate_or_general(
         self,

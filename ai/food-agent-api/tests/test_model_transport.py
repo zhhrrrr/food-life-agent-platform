@@ -1,4 +1,5 @@
 """Exercise provider adapters over real HTTP with an unavailable system proxy."""
+import asyncio
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -8,6 +9,7 @@ import pytest
 from app.core.config import Settings
 from app.llm.chat_model import build_chat_model
 from app.llm.embedding_model import build_embedding_model
+from app.llm.transport import close_provider_clients, provider_async_client
 from app.rag.reranker import RagReranker
 from app.search.schemas import SearchHit
 
@@ -36,7 +38,8 @@ class Provider(BaseHTTPRequestHandler):
 
 
 @pytest.mark.parametrize("adapter", ["chat", "embedding", "rerank"])
-def test_provider_connections_ignore_implicit_broken_proxy(monkeypatch, adapter):
+@pytest.mark.parametrize("async_io", [False, True], ids=["sync", "async"])
+def test_provider_connections_ignore_implicit_broken_proxy(monkeypatch, adapter, async_io):
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         monkeypatch.setenv(key, "http://127.0.0.1:9")
     monkeypatch.setenv("NO_PROXY", "")
@@ -50,8 +53,26 @@ def test_provider_connections_ignore_implicit_broken_proxy(monkeypatch, adapter)
                         embedding_provider="openai_compatible", embedding_api_key="test-key",
                         embedding_model="test-model", embedding_base_url=base_url, embedding_timeout_seconds=1,
                         rag_rerank_enabled=True, rag_rerank_base_url=base_url, rag_rerank_timeout_seconds=1)
+
+    async def call_adapter():
+        client = provider_async_client(False)
+        try:
+            if adapter == "chat":
+                assert (await build_chat_model(settings).ainvoke("hello")).content == "ok"
+            elif adapter == "embedding":
+                assert await build_embedding_model(settings).aembed_query("hello") == [1.0, 0.5]
+            else:
+                hit = SearchHit(id="test", index="test", title="test", content="test", source="test", score=1)
+                result = await RagReranker(settings, strict=True).arerank("hello", [hit], size=1)
+                assert result.applied and result.hits[0].id == "test"
+        finally:
+            await close_provider_clients()
+        assert client.is_closed
+
     try:
-        if adapter == "chat":
+        if async_io:
+            asyncio.run(call_adapter())
+        elif adapter == "chat":
             assert build_chat_model(settings).invoke("hello").content == "ok"
         elif adapter == "embedding":
             assert build_embedding_model(settings).embed_query("hello") == [1.0, 0.5]

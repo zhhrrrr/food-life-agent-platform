@@ -5,14 +5,16 @@ from typing import Any, Literal
 
 from pydantic import Field
 
+from app.core.async_runtime import io_call, method_io, run_async_flow, run_sync_flow
 from app.core.config import Settings, get_settings
-from app.llm.structured_output import invoke_structured_output_with_fallback
+from app.llm.structured_output import ainvoke_structured_output_with_fallback, invoke_structured_output_with_fallback
 from app.memory.entities import artifact_entity_groups, ordinal_index
 from app.memory.query_context import QueryContext, build_query_context
 from app.memory.session_memory import SessionTurn
 from app.rag.chain_models import (
     AgentChainResult,
     QueryRewriteBase,
+    ainvoke_grounded_answer,
     invoke_grounded_answer,
     merge_capabilities,
     select_references,
@@ -25,7 +27,7 @@ from app.tools.registry import ToolRegistry
 from app.tools.trade_tools import build_trade_tool_registry
 from app.trade.gateway_client import GatewayQueryResult, TradeGatewayClient
 from app.trade.policy import detect_trade_mutation
-from app.trade.tool_selector import build_read_scope, select_trade_tool_calls
+from app.trade.tool_selector import aselect_trade_tool_calls, build_read_scope, select_trade_tool_calls
 
 logger = logging.getLogger("food_agent.trade.chain")
 
@@ -93,13 +95,20 @@ class TradeChain:
         self.tool_executor = ToolExecutor(self.tool_registry, settings=self.settings)
 
     @tool_budgeted
-    def run(
+    def run(self, *args, **kwargs) -> TradeChainResult:
+        return run_sync_flow(self._run(*args, **kwargs))
+
+    @tool_budgeted
+    async def arun(self, *args, **kwargs) -> TradeChainResult:
+        return await run_async_flow(self._run(*args, **kwargs))
+
+    def _run(
         self,
         message: str,
         authorization: str = "",
         upstream_artifacts: dict[str, object] | None = None,
         session_history: list[SessionTurn] | None = None,
-    ) -> TradeChainResult:
+    ):
         groups = artifact_entity_groups(upstream_artifacts or {})
         history = list(session_history or [])
         if groups:
@@ -109,7 +118,7 @@ class TradeChain:
         if query_context.clarification:
             return TradeChainResult(response=query_context.clarification, rag_mode="reference_clarification",
                 query=message, rewritten_query=message, capabilities=["clarify"])
-        rewrite = self.rewrite_query(message, query_context)
+        rewrite = yield method_io(self, "rewrite_query", message, query_context)
         blocked_action = detect_trade_mutation(message)
         if blocked_action:
             return TradeChainResult(
@@ -129,7 +138,7 @@ class TradeChain:
                 ],
             )
 
-        query_results = self._query_facts(
+        query_results = yield from self._query_facts(
             message,
             rewrite,
             authorization,
@@ -152,7 +161,7 @@ class TradeChain:
         facts = _facts(successful_results)
         context = _context_summary(facts)
         references = _references(successful_results)
-        generation = invoke_grounded_answer(
+        generation = yield io_call(invoke_grounded_answer, ainvoke_grounded_answer,
             settings=self.settings,
             messages=_answer_messages(message, rewrite, context),
             fallback_answer=_template_answer(context),
@@ -177,14 +186,20 @@ class TradeChain:
             ],
         )
 
-    def rewrite_query(
+    def rewrite_query(self, message: str, query_context: QueryContext | None = None) -> TradeQueryRewrite:
+        return run_sync_flow(self._rewrite_query(message, query_context))
+
+    async def arewrite_query(self, message: str, query_context: QueryContext | None = None) -> TradeQueryRewrite:
+        return await run_async_flow(self._rewrite_query(message, query_context))
+
+    def _rewrite_query(
         self,
         message: str,
         query_context: QueryContext | None = None,
-    ) -> TradeQueryRewrite:
+    ):
         context = query_context or build_query_context(message, None)
         fallback = _fallback_rewrite(message, context.retrieval_query)
-        result = invoke_structured_output_with_fallback(
+        result = yield io_call(invoke_structured_output_with_fallback, ainvoke_structured_output_with_fallback,
             settings=self.settings,
             schema=TradeQueryRewrite,
             messages=_rewrite_messages(message, context.history_prompt),
@@ -210,7 +225,7 @@ class TradeChain:
         authorization: str,
         upstream_artifacts: dict[str, object],
         query_context: QueryContext,
-    ) -> list[GatewayQueryResult]:
+    ):
         capabilities = set(rewrite.capabilities)
         ordinal = ordinal_index(message)
         package_id = (
@@ -318,14 +333,14 @@ class TradeChain:
                     **{call.name: {key: value for key, value in call.arguments.items() if key in known}
                        for call in required_calls}},
             })
-            selected_calls = select_trade_tool_calls(
+            selected_calls = yield io_call(select_trade_tool_calls, aselect_trade_tool_calls,
                 settings=self.settings, registry=self.tool_registry, message=message,
                 capabilities=capabilities, fallback_calls=required_calls, context=context,
                 chat_model=self.chat_model, conversation_context=query_context.history_prompt,
             )
-        executions = self.tool_executor.execute(
-            selected_calls,
-            context,
+        executions = yield io_call(
+            lambda: self.tool_executor.execute(selected_calls, context),
+            lambda: self.tool_executor.aexecute(selected_calls, context, concurrent_reads=True),
         )
         results.extend(
             _tool_execution_result(execution, self.tool_registry)

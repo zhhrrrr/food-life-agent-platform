@@ -5,13 +5,14 @@ from typing import Any, Literal
 from pydantic import Field
 
 from app.core.config import Settings, get_settings
-from app.llm.structured_output import invoke_structured_output_with_fallback
+from app.llm.structured_output import ainvoke_structured_output_with_fallback, invoke_structured_output_with_fallback
 from app.memory.long_term_memory import requests_history
 from app.memory.query_context import QueryContext, build_query_context
 from app.memory.session_memory import SessionTurn
 from app.rag.chain_models import (
     AgentChainResult,
     QueryRewriteBase,
+    ainvoke_grounded_answer,
     invoke_grounded_answer,
     merge_capabilities,
     select_references,
@@ -52,6 +53,54 @@ class SupportChain:
         session_history: list[SessionTurn] | None = None,
         memory_context: dict | None = None,
     ) -> AgentChainResult:
+        query_context = self._query_context(message, session_history, memory_context)
+        if isinstance(query_context, AgentChainResult):
+            return query_context
+        rewrite = self.rewrite_query(message, query_context)
+        retrieval = self.retriever.retrieve(
+            "support",
+            rewrite.search_query,
+            size=5,
+            original_query=query_context.retrieval_query,
+            rerank_query=rewrite.search_query,
+        )
+
+        arguments = self._answer_arguments(message, query_context, rewrite, retrieval, upstream_artifacts)
+        if isinstance(arguments, AgentChainResult):
+            return arguments
+        options, evidence, upstream_references = arguments
+        return self._result(
+            message, rewrite, retrieval, evidence, upstream_references, invoke_grounded_answer(**options),
+        )
+
+    async def arun(
+        self,
+        message: str,
+        upstream_artifacts: dict[str, object] | None = None,
+        session_history: list[SessionTurn] | None = None,
+        memory_context: dict | None = None,
+    ) -> AgentChainResult:
+        query_context = self._query_context(message, session_history, memory_context)
+        if isinstance(query_context, AgentChainResult):
+            return query_context
+        rewrite = await self.arewrite_query(message, query_context)
+        retrieval = await self.retriever.aretrieve(
+            "support",
+            rewrite.search_query,
+            size=5,
+            original_query=query_context.retrieval_query,
+            rerank_query=rewrite.search_query,
+        )
+
+        arguments = self._answer_arguments(message, query_context, rewrite, retrieval, upstream_artifacts)
+        if isinstance(arguments, AgentChainResult):
+            return arguments
+        options, evidence, upstream_references = arguments
+        return self._result(
+            message, rewrite, retrieval, evidence, upstream_references, await ainvoke_grounded_answer(**options),
+        )
+
+    def _query_context(self, message, session_history, memory_context):
         if (memory_context and (memory_context.get("historical_request") or requests_history(message))
                 and not any(word in message for word in ("规则", "政策", "退款", "支付", "库存", "价格", "订单状态"))):
             events = memory_context.get("events", [])
@@ -63,15 +112,9 @@ class SupportChain:
         if query_context.clarification:
             return AgentChainResult(response=query_context.clarification, rag_mode="reference_clarification",
                 query=message, rewritten_query=message, capabilities=["clarify"])
-        rewrite = self.rewrite_query(message, query_context)
-        retrieval = self.retriever.retrieve(
-            "support",
-            rewrite.search_query,
-            size=5,
-            original_query=query_context.retrieval_query,
-            rerank_query=rewrite.search_query,
-        )
+        return query_context
 
+    def _answer_arguments(self, message, query_context, rewrite, retrieval, upstream_artifacts):
         if not retrieval.has_hits:
             return AgentChainResult(
                 response=_no_evidence_message(),
@@ -92,7 +135,7 @@ class SupportChain:
             *[hit.id for hit in evidence.hits],
             *[str(reference["id"]) for reference in upstream_references],
         ]
-        generation = invoke_grounded_answer(
+        return dict(
             settings=self.settings,
             messages=_answer_messages(
                 message,
@@ -106,7 +149,10 @@ class SupportChain:
             operation="support_answer",
             logger=logger,
             chat_model=self.chat_model,
-        )
+        ), evidence, upstream_references
+
+    @staticmethod
+    def _result(message, rewrite, retrieval, evidence, upstream_references, generation) -> AgentChainResult:
         answer = generation.answer
         reference_dicts = [
             *[reference.model_dump() for reference in evidence.references],
@@ -144,6 +190,28 @@ class SupportChain:
             logger=logger,
             chat_model=self.chat_model,
         )
+        return self._merge_rewrite(result, fallback)
+
+    async def arewrite_query(
+        self,
+        message: str,
+        query_context: QueryContext | None = None,
+    ) -> SupportQueryRewrite:
+        context = query_context or build_query_context(message, None)
+        fallback = _fallback_rewrite(message, context.retrieval_query)
+        result = await ainvoke_structured_output_with_fallback(
+            settings=self.settings,
+            schema=SupportQueryRewrite,
+            messages=_rewrite_messages(message, context.history_prompt),
+            fallback=fallback,
+            operation="support_query_rewrite",
+            logger=logger,
+            chat_model=self.chat_model,
+        )
+        return self._merge_rewrite(result, fallback)
+
+    @staticmethod
+    def _merge_rewrite(result, fallback):
         return result.model_copy(
             update={
                 "capabilities": merge_capabilities(
@@ -152,6 +220,7 @@ class SupportChain:
                 )
             }
         )
+
 
 def _fallback_rewrite(
     message: str,

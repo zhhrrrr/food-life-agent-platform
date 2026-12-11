@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import math
 from threading import Lock
@@ -13,6 +14,7 @@ from app.memory.session_memory import (
     SessionTurn,
     should_use_session_history,
 )
+from app.tools.budget import bounded_http_timeout
 
 logger = logging.getLogger("food_agent.graph.semantic_router")
 
@@ -36,6 +38,7 @@ class SemanticRouter:
         self.embedding_model = embedding_model
         self._route_vectors: list[list[float]] | None = None
         self._cache_lock = Lock()
+        self._async_cache_lock = asyncio.Lock()
         self._retry_after = 0.0
 
     def match(
@@ -54,25 +57,56 @@ class SemanticRouter:
             query_vector = _validate_vector(
                 model.embed_query(build_semantic_query(message, history or []))
             )
-            scored = [
-                (example, cosine_similarity(query_vector, vector))
-                for example, vector in zip(ROUTE_EXAMPLES, route_vectors, strict=True)
-            ]
+            match = self._score(query_vector, route_vectors)
             self._retry_after = 0.0
         except Exception as exc:  # noqa: BLE001 - external embedding boundary
-            self._retry_after = (
-                monotonic() + self.settings.semantic_router_failure_cooldown_seconds
-            )
-            logger.warning(
-                "semantic_router_embedding_failed error=%s", type(exc).__name__
-            )
+            self._embedding_failed(exc)
+            return None
+        return match
+
+    async def amatch(self, message: str, history: list[SessionTurn] | None = None) -> SemanticRouteMatch | None:
+        if not self.settings.semantic_router_enabled or monotonic() < self._retry_after:
             return None
 
+        try:
+            model = self.embedding_model or build_embedding_model(self.settings)
+            async with asyncio.timeout(bounded_http_timeout(self.settings.embedding_timeout_seconds)):
+                route_vectors = await self._aload_route_vectors(model)
+            query = build_semantic_query(message, history or [])
+            async with asyncio.timeout(bounded_http_timeout(self.settings.embedding_timeout_seconds)):
+                query_vector = _validate_vector(await model.aembed_query(query))
+            match = self._score(query_vector, route_vectors)
+            self._retry_after = 0.0
+        except Exception as exc:  # noqa: BLE001 - external embedding boundary
+            self._embedding_failed(exc)
+            return None
+        return match
+
+    def _score(self, query_vector: list[float], route_vectors: list[list[float]]) -> SemanticRouteMatch:
+        scored = [
+            (example, cosine_similarity(query_vector, vector))
+            for example, vector in zip(ROUTE_EXAMPLES, route_vectors, strict=True)
+        ]
         return score_semantic_route(
             scored,
             high_threshold=self.settings.semantic_router_high_threshold,
             min_margin=self.settings.semantic_router_min_margin,
         )
+
+    def _embedding_failed(self, exc: Exception) -> None:
+        self._retry_after = monotonic() + self.settings.semantic_router_failure_cooldown_seconds
+        logger.warning("semantic_router_embedding_failed error=%s", type(exc).__name__)
+
+    async def _aload_route_vectors(self, model: Any) -> list[list[float]]:
+        if self._route_vectors is not None:
+            return self._route_vectors
+        async with self._async_cache_lock:
+            if self._route_vectors is None:
+                if monotonic() < self._retry_after:
+                    raise ValueError("semantic router embedding is cooling down")
+                vectors = await model.aembed_documents([example.text for example in ROUTE_EXAMPLES])
+                self._route_vectors = _validate_route_vectors(vectors)
+        return self._route_vectors
 
     def _load_route_vectors(self, model: Any) -> list[list[float]]:
         if self._route_vectors is not None:
@@ -83,12 +117,14 @@ class SemanticRouter:
                 vectors = model.embed_documents(
                     [example.text for example in ROUTE_EXAMPLES]
                 )
-                if len(vectors) != len(ROUTE_EXAMPLES):
-                    raise ValueError(
-                        "embedding response count does not match route examples"
-                    )
-                self._route_vectors = [_validate_vector(vector) for vector in vectors]
+                self._route_vectors = _validate_route_vectors(vectors)
         return self._route_vectors
+
+
+def _validate_route_vectors(vectors: list[list[float]]) -> list[list[float]]:
+    if len(vectors) != len(ROUTE_EXAMPLES):
+        raise ValueError("embedding response count does not match route examples")
+    return [_validate_vector(vector) for vector in vectors]
 
 
 # 最后两轮对话

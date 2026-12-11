@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Iterable
@@ -8,9 +9,13 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from app.core.async_runtime import run_blocking
 from app.core.config import Settings, get_settings
 from app.memory.session_memory import AgentMemoryClient
 from app.rag.embedding import RagEmbeddingService
+from app.rag.fusion import reciprocal_rank_fusion
+from app.rag.reranker import RagReranker
+from app.search.schemas import SearchHit
 from app.vector.milvus_client import ensure_collection_loaded, get_milvus_client
 
 logger = logging.getLogger("food_agent.memory.long_term")
@@ -173,6 +178,18 @@ class LongTermMemoryService:
                     "events": self._event_context(objective, int(user_id), authorization, include_preferences=True)}
         return {}
 
+    async def acontext_for_task(self, agent: str, objective: str, user_id: str, authorization: str, *,
+                                profile: dict, historical_request: bool = False) -> dict:
+        if not self.settings.long_term_memory_enabled or not user_id or not authorization:
+            return {}
+        if agent == "recommend":
+            return {"profile": profile, "events": await self._aevent_context(objective, int(user_id), authorization)}
+        if agent == "support" and historical_request:
+            return {"historical_request": True, "events": await self._aevent_context(
+                objective, int(user_id), authorization, include_preferences=True,
+            )}
+        return {}
+
     def remember_explicit(self, message: str, user_id: str, authorization: str, turn_id: str) -> None:
         if not self.settings.long_term_memory_enabled or not user_id or not authorization:
             return
@@ -190,12 +207,46 @@ class LongTermMemoryService:
             )
         # Java updates the profile, canonical event and Outbox within one transaction.
 
+    async def aremember_explicit(self, message: str, user_id: str, authorization: str, turn_id: str) -> None:
+        if not self.settings.long_term_memory_enabled or not user_id or not authorization:
+            return
+        from app.memory.preferences import apreference_updates
+
+        for update in await apreference_updates(message, settings=self.settings):
+            if update.operation == "delete":
+                await self.java_client.adelete_profile(authorization, "food_preference", update.key)
+                continue
+            await self.java_client.aupsert_profile(
+                authorization,
+                memory_type="food_preference",
+                memory_key=update.key,
+                value_json=update.model_dump_json(exclude={"key", "evidence"}, exclude_none=True),
+                source_turn_id=turn_id,
+            )
+
     def load_profile(self, user_id: str, authorization: str) -> dict:
         if not self.settings.long_term_memory_enabled or not user_id or not authorization:
             return {}
+        try:
+            return self._profile(self.java_client.load_profile(authorization))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("long_term_profile_load_failed error=%s", type(exc).__name__)
+            return {}
+
+    async def aload_profile(self, user_id: str, authorization: str) -> dict:
+        if not self.settings.long_term_memory_enabled or not user_id or not authorization:
+            return {}
+        try:
+            return self._profile(await self.java_client.aload_profile(authorization))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("long_term_profile_load_failed error=%s", type(exc).__name__)
+            return {}
+
+    @staticmethod
+    def _profile(rows):
         profile = {}
         try:
-            for item in self.java_client.load_profile(authorization):
+            for item in rows:
                 key = item.get("memoryKey")
                 if key not in {"favorite", "avoid", "allergy", "budget"}:
                     continue
@@ -210,9 +261,6 @@ class LongTermMemoryService:
         return profile
 
     def _event_context(self, message: str, user_id: int, authorization: str, *, include_preferences: bool = False) -> list[dict]:
-        from app.rag.fusion import reciprocal_rank_fusion
-        from app.rag.reranker import RagReranker
-        from app.search.schemas import SearchHit
         vector_ids = []
         try:
             vector_ids = [e.event_id for e in self.vector_store.search(
@@ -223,25 +271,64 @@ class LongTermMemoryService:
             # Rehydrate vectors from MySQL: deleted/expired/superseded rows cannot leak back into a prompt.
             current = self.java_client.events(authorization, ids=vector_ids) if vector_ids else []
             lexical = self.java_client.events(authorization, query=message)
-            hits = lambda rows: [SearchHit(id=r["eventId"], title=r["eventType"], content=r["content"],
-                                          source="user_memory", metadata=r) for r in rows if include_preferences or r.get("entityType") != "preference"]
-            by_id = {r["eventId"]: r for r in current}
-            vector_rows = [by_id[i] for i in vector_ids if i in by_id]
-            fused = reciprocal_rank_fusion([("vector", hits(vector_rows)), ("lexical", hits(lexical))])
+            fused = self._fuse_events(vector_ids, current, lexical, include_preferences)
             ranked = RagReranker(self.settings).rerank(message, fused, size=self.settings.long_term_memory_top_k).hits
-            budget = self.settings.memory_context_max_chars // 2
-            result = []
-            for hit in ranked:
-                item = {"event_id": hit.id, "content": hit.content, "occurred_at": hit.metadata.get("occurredAt"),
-                        "source_turn_id": hit.metadata.get("sourceTurnId"), "historical": True}
-                budget -= len(json.dumps(item, ensure_ascii=False))
-                if budget < 0:
-                    break
-                result.append(item)
-            return result
+            return self._bounded_history(ranked)
         except Exception as exc:  # noqa: BLE001 - recall must degrade without blocking business execution
             logger.warning("long_term_event_recall_failed error=%s", type(exc).__name__)
             return []
+
+    async def _aevent_context(self, message: str, user_id: int, authorization: str, *, include_preferences: bool = False) -> list[dict]:
+        async def current_events():
+            vector_ids = []
+            try:
+                vector = await self.embeddings.aembed_query(message)
+                events = await run_blocking(
+                    self.vector_store.search, user_id, vector, limit=self.settings.long_term_memory_candidate_k,
+                    namespace="memory-milvus", workers=4,
+                )
+                vector_ids = [event.event_id for event in events]
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("long_term_vector_search_failed error=%s", type(exc).__name__)
+            current = await self.java_client.aevents(authorization, ids=vector_ids) if vector_ids else []
+            return vector_ids, current
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                current_task = group.create_task(current_events())
+                lexical_task = group.create_task(self.java_client.aevents(authorization, query=message))
+            vector_ids, current = current_task.result()
+            fused = self._fuse_events(vector_ids, current, lexical_task.result(), include_preferences)
+            ranked = await RagReranker(self.settings).arerank(message, fused, size=self.settings.long_term_memory_top_k)
+            return self._bounded_history(ranked.hits)
+        except Exception as exc:  # noqa: BLE001 - recall must degrade without blocking business execution
+            logger.warning("long_term_event_recall_failed error=%s", type(exc).__name__)
+            return []
+
+    @staticmethod
+    def _fuse_events(vector_ids, current, lexical, include_preferences):
+        def hits(rows):
+            return [
+                SearchHit(id=row["eventId"], title=row["eventType"], content=row["content"],
+                          source="user_memory", metadata=row)
+                for row in rows if include_preferences or row.get("entityType") != "preference"
+            ]
+
+        by_id = {row["eventId"]: row for row in current}
+        vector_rows = [by_id[event_id] for event_id in vector_ids if event_id in by_id]
+        return reciprocal_rank_fusion([("vector", hits(vector_rows)), ("lexical", hits(lexical))])
+
+    def _bounded_history(self, ranked):
+        budget = self.settings.memory_context_max_chars // 2
+        result = []
+        for hit in ranked:
+            item = {"event_id": hit.id, "content": hit.content, "occurred_at": hit.metadata.get("occurredAt"),
+                    "source_turn_id": hit.metadata.get("sourceTurnId"), "historical": True}
+            budget -= len(json.dumps(item, ensure_ascii=False))
+            if budget < 0:
+                break
+            result.append(item)
+        return result
 
 
 def utc_epoch(value: Any) -> int:
