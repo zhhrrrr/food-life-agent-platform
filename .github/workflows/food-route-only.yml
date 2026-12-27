@@ -1,0 +1,27 @@
+name: Offline food route contract rehearsal
+
+on:
+  push:
+    branches:
+      - ci-route/**
+
+permissions:
+  contents: read
+
+jobs:
+  route-contract:
+    name: Offline route contract only (not deployment)
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/ci-route/')
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout pushed revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - name: Verify offline gateway route contract
+        run: python -B ci/food-routing/ci_check.py

@@ -1,0 +1,9 @@
+{
+  "deploy/nacos/configs/food-gateway-service.yaml": "e55c923455d6ce07c0318a5c6ad8f4b0581a4cd0b8972407cddc1362faf76b78",
+  "food-gateway-service/src/main/java/com/foodlife/gateway/config/AgentRouteConfiguration.java": "e47c18d7fc8e8eaa91b5597388b673157a88b613d26d82dd74c8781b8f3d82cc",
+  "food-gateway-service/src/main/java/com/foodlife/gateway/filter/GatewayAuthFilter.java": "ab713ee70a4d337fa06bae78bcdeedb699b42351ca3cace7623b934504794bda",
+  "food-life-agent-web/src/api/agent.ts": "0853f8d88271d916a2350623e40e4a0ce1b871db374dc0ef96046a9dc90f4114",
+  "food-life-agent-web/src/api/http.ts": "f9de52cdd9b88ff61a99189b89da34accc9bea059ccbfe63c3aab9b093550b11",
+  "food-life-agent-web/src/router/index.ts": "0d5d54f3ae8ee21fd0b48b6c1450515178016169df768cacbee0e226aa10e0d5",
+  "food-life-agent-web/vite.config.ts": "0620d6043cd00c5086a98d9ece8aa5de4906505f2cf43cf95c53254f91b69ac8"
+}

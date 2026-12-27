@@ -47,11 +47,30 @@ export interface PurchaseOption {
   matches_preferences?: boolean
 }
 
+export interface AgentTaskStatus {
+  task_id?: string
+  agent?: string
+  status?: string
+  attempts?: number
+  error_code?: string
+}
+
+export interface AgentReference {
+  id: string
+  title: string
+  source: string
+  score?: number
+}
+
 export interface AgentResponse {
   session_id: string
   run_id: string
   execution_status: string
   response: string
+  request_id?: string
+  plan_revision?: number
+  task_statuses?: AgentTaskStatus[]
+  references?: AgentReference[]
   trade?: TradeWorkflow | null
   interrupt?: AgentInterrupt | null
   purchase_options?: PurchaseOption[]

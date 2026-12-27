@@ -1,0 +1,18 @@
+[
+  "test_aliases_method_query",
+  "test_deterministic_render",
+  "test_duplicate_location_refused",
+  "test_internal_not_proxied",
+  "test_known_spa_paths",
+  "test_missing_index_refused",
+  "test_no_listener_tls_or_upstream_endpoints",
+  "test_noncanonical_not_modeled",
+  "test_post_spa_refused",
+  "test_protected_gateway_endpoint_not_turned_into_spa",
+  "test_source_drift_refused",
+  "test_spoof_header_stripping_all_locations",
+  "test_sse_path",
+  "test_static_paths",
+  "test_unknown_paths_not_spa",
+  "test_wrong_preview_refused"
+]
